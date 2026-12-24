@@ -1,0 +1,47 @@
+name: hetchy
+
+services:
+  app:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: localhost/hetchy-app
+    # An init process as PID 1 reaps orphaned processes; without it, every
+    # git subprocess a test orphans stays a zombie until the container hits
+    # its process limit and nothing more can start.
+    init: true
+    command: sleep infinity
+    volumes:
+      - ..:/workspaces/hetchy:z
+    environment:
+      # S3-compatible local bucket (SeaweedFS's S3 gateway)
+      S3_ENDPOINT: http://s3:8333
+      AWS_ACCESS_KEY_ID: hetchy
+      AWS_SECRET_ACCESS_KEY: hetchy-secret
+      AWS_REGION: us-east-1
+      # GCS emulator (fake-gcs-server); the Go client honours this variable
+      STORAGE_EMULATOR_HOST: http://gcs:4443
+    depends_on:
+      - s3
+      - gcs
+
+  s3:
+    image: docker.io/chrislusf/seaweedfs:4.59
+    # Small volumes, and room for many: each bucket's collection starts as
+    # several volumes at once, which a small disk could refuse.
+    command: server -dir=/data -s3 -s3.port=8333 -ip.bind=0.0.0.0 -master.volumeSizeLimitMB=64 -volume.max=200
+    environment:
+      AWS_ACCESS_KEY_ID: hetchy
+      AWS_SECRET_ACCESS_KEY: hetchy-secret
+    volumes:
+      - s3-data:/data
+
+  gcs:
+    image: docker.io/fsouza/fake-gcs-server:1.56.1
+    command: -scheme http -port 4443 -backend filesystem -filesystem-root /storage -public-host gcs:4443
+    volumes:
+      - gcs-data:/storage
+
+volumes:
+  s3-data:
+  gcs-data:

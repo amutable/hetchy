@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# Check that a built container image is fit to publish, and that it runs:
+#
+#   scripts/check-image localhost/hetchy:dev
+#
+# Its labels, user and licenses are there; it holds one program and no
+# shell; and it serves, as the version its label names, with a read-only
+# file system and no privileges. Uses podman, or docker without it (ENGINE
+# overrides).
+set -euo pipefail
+
+image=${1:?usage: scripts/check-image IMAGE}
+engine=${ENGINE:-$(command -v podman || command -v docker)}
+ok() { echo "ok    $*"; }
+fail() { echo "FAIL  $*" >&2; exit 1; }
+
+inspect() { "$engine" image inspect --format "$1" "$image"; }
+label() { inspect "{{index .Config.Labels \"org.opencontainers.image.$1\"}}"; }
+
+[ "$(label licenses)" = Apache-2.0 ] || fail "licenses label: $(label licenses)"
+for l in title description source version revision; do
+	[ -n "$(label $l)" ] || fail "no $l label"
+done
+version=$(label version)
+ok "labels (version $version, revision $(label revision))"
+[ "$(inspect '{{.Config.User}}')" = 65532:65532 ] || fail "user: $(inspect '{{.Config.User}}')"
+ok "runs as a non-root user, by number"
+
+tmp=$(mktemp -d)
+container=
+cleanup() {
+	[ -z "$container" ] || "$engine" rm -f "$container" >/dev/null
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+
+container=$("$engine" run -d --read-only --cap-drop=ALL --security-opt no-new-privileges \
+	-p 127.0.0.1::8080 -e HETCHY_STORE=memory -e HETCHY_AUTH=none "$image")
+"$engine" export "$container" | tar -t >"$tmp/files"
+for f in hetchy licenses/LICENSE licenses/NOTICE licenses/THIRD-PARTY-NOTICES etc/ssl/certs/ca-certificates.crt; do
+	grep -qxF "$f" "$tmp/files" || fail "no /$f"
+done
+ok "the server, its licenses and CA certificates"
+! grep -E '(^|/)(sh|bash|busybox|apt|dpkg|go)$|^src/|\.git/' "$tmp/files" || fail "files that do not belong"
+ok "no shell, package manager, toolchain or source"
+
+address=$("$engine" port "$container" 8080 | head -1)
+for _ in $(seq 50); do
+	health=$(curl -fsS "http://$address/health" 2>/dev/null) && break
+	sleep 0.2
+done
+grep -qxF "version $version" <<<"${health:-}" ||
+	{ "$engine" logs "$container" >&2; fail "/health answered: ${health:-nothing}"; }
+ok "serves, read-only and without privileges, as version $version"

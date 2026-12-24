@@ -1,0 +1,532 @@
+openapi: 3.1.0
+info:
+  title: Hetchy API
+  version: 1.1.0
+  summary: Commit to and read Git repositories kept in object storage.
+  license:
+    name: Apache 2.0
+    identifier: Apache-2.0
+  description: |
+    Repositories are addressed by name, URL-encoded as one path segment
+    (`team/project` is `team%2Fproject`). The same repositories are served
+    to Git clients over smart HTTP at `/<name>.git`.
+
+    Every error has the same shape (`Error`).
+paths:
+  /api/v1/repos/{repo}/commits:
+    post:
+      operationId: createCommit
+      summary: Apply changes as one commit on top of a branch
+      description: |
+        Creates the repository and the branch if they do not exist.
+
+        With `expectedHead`, the commit is made only if the branch is still
+        at that commit (or, for `null`, does not exist yet); otherwise
+        nothing is written and the answer is 409 with the branch's current
+        head. The check and the branch update are one atomic step.
+
+        With an idempotency key (`idempotencyKey` or the `Idempotency-Key`
+        header), a repeat of a request that already committed returns that
+        commit with status 200, even if the branch has moved since; keys are
+        remembered for 24 hours.
+
+        Files can be sent as they are, as `multipart/form-data`: a first
+        part named `commit` holds the request, as JSON, with no `content`
+        or `encoding` in its puts; then one part for each put, named by its
+        path exactly as given in `changes`, holds the file's bytes. Each file
+        is stored as it arrives, so files need not be base64-encoded nor
+        fit in one JSON document; each is bounded by the server's limit for
+        one object, as in a push, and the request as a whole by a larger
+        one.
+      parameters:
+        - $ref: '#/components/parameters/Repo'
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema: {$ref: '#/components/schemas/IdempotencyKey'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {$ref: '#/components/schemas/CommitRequest'}
+          multipart/form-data:
+            schema: {$ref: '#/components/schemas/MultipartCommit'}
+            encoding:
+              commit: {contentType: application/json}
+      responses:
+        '201':
+          description: The commit was made.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitResult'}
+        '200':
+          description: The idempotency key had been used; this is that request's commit.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/CommitResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '409': {$ref: '#/components/responses/Error'}
+        '413': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/repos/{repo}/gc:
+    post:
+      operationId: collectGarbage
+      summary: Delete a repository's unlisted packs that are old enough
+      description: |
+        Removes packs the repository's manifest does not list (left by
+        pushes and commits that lost a race or failed) once they are older
+        than the grace period (2 hours). Safe to run at any time, alongside
+        any traffic.
+      parameters:
+        - $ref: '#/components/parameters/Repo'
+      responses:
+        '200':
+          description: What was collected.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/GCReport'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/gc:
+    post:
+      operationId: collectAllGarbage
+      summary: Collect garbage in every repository
+      description: |
+        As `collectGarbage`, for each repository in the bucket in turn. If
+        one cannot be collected, the rest still are, and the answer is the
+        first such error.
+      responses:
+        '200':
+          description: What was collected, per repository.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [repos]
+                properties:
+                  repos:
+                    type: array
+                    items: {$ref: '#/components/schemas/GCReport'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/repos/{repo}/resolve:
+    get:
+      operationId: resolve
+      summary: Resolve a commit-ish to a commit
+      parameters:
+        - $ref: '#/components/parameters/Repo'
+        - $ref: '#/components/parameters/Rev'
+      responses:
+        '200':
+          description: The commit the revision names.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/ResolveResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/repos/{repo}/tree:
+    get:
+      operationId: listTree
+      summary: List a directory of a commit
+      parameters:
+        - $ref: '#/components/parameters/Repo'
+        - $ref: '#/components/parameters/Rev'
+        - $ref: '#/components/parameters/Path'
+        - name: recursive
+          in: query
+          required: false
+          description: List everything beneath the directory, up to 10000 entries.
+          schema: {type: boolean, default: false}
+      responses:
+        '200':
+          description: The directory's entries, sorted as Git sorts them.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/TreeResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+  /api/v1/repos/{repo}/blob:
+    get:
+      operationId: readBlob
+      summary: Read a file of a commit
+      parameters:
+        - $ref: '#/components/parameters/Repo'
+        - $ref: '#/components/parameters/Rev'
+        - name: path
+          in: query
+          required: true
+          schema: {type: string, minLength: 1, maxLength: 4096}
+        - name: format
+          in: query
+          required: false
+          description: '`raw` returns the bytes; `json` returns them base64-encoded with metadata.'
+          schema: {type: string, enum: [raw, json], default: raw}
+      responses:
+        '200':
+          description: The file.
+          headers:
+            X-Hetchy-Commit:
+              description: The commit the revision resolved to.
+              schema: {$ref: '#/components/schemas/ObjectId'}
+            ETag:
+              description: The blob's object id, quoted.
+              schema: {type: string}
+          content:
+            application/octet-stream:
+              schema: {type: string, contentMediaType: application/octet-stream}
+            application/json:
+              schema: {$ref: '#/components/schemas/BlobResult'}
+        '400': {$ref: '#/components/responses/Error'}
+        '401': {$ref: '#/components/responses/Unauthenticated'}
+        '403': {$ref: '#/components/responses/Forbidden'}
+        '404': {$ref: '#/components/responses/Error'}
+        '422': {$ref: '#/components/responses/Error'}
+        '500': {$ref: '#/components/responses/Error'}
+        '503': {$ref: '#/components/responses/Unavailable'}
+components:
+  parameters:
+    Repo:
+      name: repo
+      in: path
+      required: true
+      description: The repository name, URL-encoded.
+      schema: {type: string, minLength: 1, maxLength: 200}
+    Rev:
+      name: rev
+      in: query
+      required: false
+      description: |
+        A commit-ish: `HEAD` (the default), a branch, tag or ref name, or a
+        full or unambiguous abbreviated object id, optionally followed by
+        `~<n>` and `^<n>` suffixes.
+      schema: {type: string, minLength: 1, maxLength: 1024, default: HEAD}
+    Path:
+      name: path
+      in: query
+      required: false
+      description: A directory, from the repository root; empty for the root.
+      schema: {type: string, maxLength: 4096, default: ''}
+  responses:
+    Error:
+      description: The request failed; `error.code` says how.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unauthenticated:
+      description: |
+        No credential, or one that was refused (`unauthenticated`); the
+        message says why (missing, expired, for another audience, …) and how
+        to get one that will be accepted.
+      headers:
+        WWW-Authenticate:
+          description: Basic and Bearer challenges; for a refused token, the Bearer one carries `error="invalid_token"` and the reason.
+          schema: {type: string}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Forbidden:
+      description: The credential is valid but its account is not admitted (`forbidden`); the message names the account.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+    Unavailable:
+      description: |
+        The server cannot serve this request now (`unavailable`); the
+        message says why. It had no memory free for it (it sends
+        `Retry-After`), or a write found the repository busy with other
+        writes, or took too long: nothing was done, so retry it, a write
+        with the same idempotency key. Or the repository was written by a
+        newer version of Hetchy than this server: the server must be
+        updated, and then a write can be retried with the same idempotency
+        key.
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying, when the server was busy.
+          schema: {type: integer}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+  schemas:
+    ObjectId:
+      description: |
+        An object id in the repository's object format, in lowercase
+        hexadecimal: 64 digits for SHA-256, 40 for SHA-1.
+      type: string
+      pattern: '^([0-9a-f]{40}|[0-9a-f]{64})$'
+    ObjectFormat:
+      description: |
+        A repository's object format, as Git names it. Set when the
+        repository is created and never changed.
+      type: string
+      enum: [sha256, sha1]
+    IdempotencyKey:
+      type: string
+      minLength: 1
+      maxLength: 200
+    FileMode:
+      type: string
+      enum: ['100644', '100755', '120000', '040000', '160000']
+    Signature:
+      type: object
+      additionalProperties: false
+      required: [name, email]
+      properties:
+        name: {type: string, minLength: 1, maxLength: 256}
+        email: {type: string, minLength: 1, maxLength: 256}
+        date:
+          type: string
+          format: date-time
+          description: Defaults to the time the server makes the commit.
+    PutChange:
+      type: object
+      additionalProperties: false
+      required: [op, path, content]
+      properties:
+        op: {const: put}
+        path: {type: string, minLength: 1, maxLength: 4096}
+        content: {type: string}
+        encoding:
+          type: string
+          enum: [utf-8, base64]
+          default: utf-8
+        mode:
+          type: string
+          enum: ['100644', '100755', '120000']
+          default: '100644'
+          description: '`120000` is a symbolic link whose target is the content.'
+    DeleteChange:
+      type: object
+      additionalProperties: false
+      required: [op, path]
+      properties:
+        op: {const: delete}
+        path:
+          type: string
+          minLength: 1
+          maxLength: 4096
+          description: A file, or a directory and everything in it.
+    Change:
+      oneOf:
+        - $ref: '#/components/schemas/PutChange'
+        - $ref: '#/components/schemas/DeleteChange'
+      discriminator:
+        propertyName: op
+        mapping:
+          put: '#/components/schemas/PutChange'
+          delete: '#/components/schemas/DeleteChange'
+    CommitRequest:
+      type: object
+      additionalProperties: false
+      required: [branch, message, author, changes]
+      properties:
+        branch: {type: string, minLength: 1, maxLength: 1000, examples: [main]}
+        expectedHead:
+          description: |
+            Commit only if the branch is at this commit; `null` means only if
+            the branch does not exist. Omit for an unconditional commit on
+            whatever the branch's head is when it is written.
+          oneOf:
+            - $ref: '#/components/schemas/ObjectId'
+            - type: 'null'
+        idempotencyKey: {$ref: '#/components/schemas/IdempotencyKey'}
+        message: {type: string, minLength: 1}
+        author: {$ref: '#/components/schemas/Signature'}
+        committer: {$ref: '#/components/schemas/Signature'}
+        changes:
+          type: array
+          maxItems: 10000
+          items: {$ref: '#/components/schemas/Change'}
+        allowEmpty:
+          type: boolean
+          default: false
+          description: Make the commit even if the tree does not change.
+        objectFormat:
+          description: |
+            The object format of the repository, if this commit creates it;
+            omitted, the server's default (SHA-256 unless configured
+            otherwise). Naming another format than an existing
+            repository's is refused (422).
+          allOf: [{$ref: '#/components/schemas/ObjectFormat'}]
+    PartPutChange:
+      description: A put whose content comes in the part named by its path.
+      type: object
+      additionalProperties: false
+      required: [op, path]
+      properties:
+        op: {const: put}
+        path: {type: string, minLength: 1, maxLength: 4096}
+        mode:
+          type: string
+          enum: ['100644', '100755', '120000']
+          default: '100644'
+    PartCommitRequest:
+      description: A commit request whose puts carry no content.
+      type: object
+      additionalProperties: false
+      required: [branch, message, author, changes]
+      properties:
+        branch: {type: string, minLength: 1, maxLength: 1000}
+        expectedHead:
+          oneOf:
+            - $ref: '#/components/schemas/ObjectId'
+            - type: 'null'
+        idempotencyKey: {$ref: '#/components/schemas/IdempotencyKey'}
+        message: {type: string, minLength: 1}
+        author: {$ref: '#/components/schemas/Signature'}
+        committer: {$ref: '#/components/schemas/Signature'}
+        changes:
+          type: array
+          maxItems: 10000
+          items:
+            oneOf:
+              - $ref: '#/components/schemas/PartPutChange'
+              - $ref: '#/components/schemas/DeleteChange'
+            discriminator:
+              propertyName: op
+              mapping:
+                put: '#/components/schemas/PartPutChange'
+                delete: '#/components/schemas/DeleteChange'
+        allowEmpty: {type: boolean, default: false}
+        objectFormat: {$ref: '#/components/schemas/ObjectFormat'}
+    MultipartCommit:
+      description: |
+        The `commit` part, first, then a part for each put, named by its
+        path, holding the file's bytes.
+      type: object
+      required: [commit]
+      properties:
+        commit: {$ref: '#/components/schemas/PartCommitRequest'}
+      additionalProperties: {type: string, format: binary}
+    CommitResult:
+      type: object
+      additionalProperties: false
+      required: [commit, tree, parent, branch, replayed, created]
+      properties:
+        commit: {$ref: '#/components/schemas/ObjectId'}
+        tree: {$ref: '#/components/schemas/ObjectId'}
+        parent:
+          oneOf:
+            - $ref: '#/components/schemas/ObjectId'
+            - type: 'null'
+        branch: {type: string}
+        replayed:
+          type: boolean
+          description: The idempotency key had been used; this is that commit.
+        created:
+          type: boolean
+          description: This request created the repository.
+    ResolveResult:
+      type: object
+      additionalProperties: false
+      required: [commit, tree]
+      properties:
+        commit: {$ref: '#/components/schemas/ObjectId'}
+        tree: {$ref: '#/components/schemas/ObjectId'}
+    TreeEntry:
+      type: object
+      additionalProperties: false
+      required: [path, name, mode, type, id]
+      properties:
+        path: {type: string}
+        name: {type: string}
+        mode: {$ref: '#/components/schemas/FileMode'}
+        type: {type: string, enum: [blob, tree, commit]}
+        id: {$ref: '#/components/schemas/ObjectId'}
+        size: {type: integer, minimum: 0, description: Blobs only.}
+    TreeResult:
+      type: object
+      additionalProperties: false
+      required: [commit, path, entries, truncated]
+      properties:
+        commit: {$ref: '#/components/schemas/ObjectId'}
+        path: {type: string}
+        entries:
+          type: array
+          items: {$ref: '#/components/schemas/TreeEntry'}
+        truncated:
+          type: boolean
+          description: A recursive listing stopped at 10000 entries.
+    BlobResult:
+      type: object
+      additionalProperties: false
+      required: [commit, path, id, mode, size, content]
+      properties:
+        commit: {$ref: '#/components/schemas/ObjectId'}
+        path: {type: string}
+        id: {$ref: '#/components/schemas/ObjectId'}
+        mode: {$ref: '#/components/schemas/FileMode'}
+        size: {type: integer, minimum: 0}
+        content: {type: string, contentEncoding: base64}
+    GCReport:
+      type: object
+      additionalProperties: false
+      required: [repo, deleted, listed, young, retired, consolidated]
+      properties:
+        repo: {type: string}
+        deleted:
+          type: array
+          description: Packs removed.
+          items: {type: string}
+        listed: {type: integer, minimum: 0, description: Packs in use (kept).}
+        young: {type: integer, minimum: 0, description: Unlisted packs kept because they are within the grace period.}
+        retired:
+          type: integer
+          minimum: 0
+          description: Packs consolidation took off the list within the grace period, kept for requests that may still read them.
+        consolidated:
+          type: integer
+          minimum: 0
+          description: Packs merged into one before collecting, when the repository listed more than eight (0 otherwise).
+    Error:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - not_found
+                - conflict
+                - nothing_to_commit
+                - idempotency_key_reused
+                - unprocessable
+                - too_large
+                - unauthenticated
+                - forbidden
+                - unavailable
+                - internal
+            message: {type: string}
+            currentHead:
+              description: For a conflict, the branch's head now (`null` if it does not exist).
+              oneOf:
+                - $ref: '#/components/schemas/ObjectId'
+                - type: 'null'

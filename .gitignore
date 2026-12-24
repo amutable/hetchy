@@ -1,0 +1,9 @@
+# Written by the scripts and by local builds
+/.hetchy-env.*
+/dist/
+/hetchy
+/specs/*_TTrace_*
+# Archives dropped into the checkout
+/*.zip
+/*.tar
+/*.tar.gz

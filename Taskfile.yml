@@ -1,0 +1,66 @@
+version: '3'
+
+vars:
+  TLC: java -XX:+UseParallelGC -cp {{.TLA2TOOLS | default "/opt/tla/tla2tools.jar"}} tlc2.TLC -workers auto -cleanup -noGenerateSpecTE -metadir /tmp/tlc-states
+
+tasks:
+  build:
+    desc: Build all packages
+    cmds:
+      - go build ./...
+
+  test:
+    desc: Run the tests with the race detector (against the S3 and GCS emulators)
+    cmds:
+      - go test -race -count=1 ./...
+
+  image:
+    desc: Build the container image as localhost/hetchy:dev and check it (needs podman; run it on the host, not in the devcontainer)
+    cmds:
+      - podman build --build-arg VERSION="$(git describe --always --dirty)" --build-arg REVISION="$(git rev-parse HEAD)" -t localhost/hetchy:dev .
+      - scripts/check-image localhost/hetchy:dev
+
+  lint:
+    desc: Vet the code and check formatting
+    cmds:
+      - go vet ./...
+      - test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+
+  tla:
+    desc: Model-check the TLA+ specs in specs/
+    cmds:
+      - '{{.TLC}} -config specs/ManifestUpdateGC.cfg specs/ManifestUpdate.tla'
+      - '{{.TLC}} -config specs/ManifestUpdateGC2.cfg specs/ManifestUpdate.tla'
+      - '{{.TLC}} -config specs/ManifestUpdate.cfg specs/ManifestUpdate.tla'
+      - '{{.TLC}} -config specs/ForcePushConfirm.cfg specs/ForcePushConfirm.tla'
+      - '{{.TLC}} -config specs/PackRetire.cfg specs/PackRetire.tla'
+      - '{{.TLC}} -config specs/PackRetireRebuild.cfg specs/PackRetire.tla'
+
+  tla:hazards:
+    desc: Check that the TLA+ models still catch the hazards in specs/hazards/ (each must fail)
+    cmds:
+      - for: { var: CFGS }
+        cmd: |
+          # A hazard is a configuration of the spec its name starts with
+          # (<Spec>.<hazard>.cfg, when specs/<Spec>.tla exists), or else of
+          # ManifestUpdate.tla.
+          spec=ManifestUpdate
+          prefix=$(basename {{.ITEM}}); prefix=${prefix%%.*}
+          [ -f "specs/$prefix.tla" ] && spec=$prefix
+          if {{.TLC}} -config {{.ITEM}} specs/$spec.tla > /tmp/tlc-hazard.log 2>&1; then
+            echo "{{.ITEM}}: no violation found, but one was expected" >&2; exit 1
+          fi
+          grep -q "is violated" /tmp/tlc-hazard.log || { cat /tmp/tlc-hazard.log >&2; exit 1; }
+          echo "{{.ITEM}}: violation found, as expected"
+    vars:
+      CFGS:
+        sh: ls specs/hazards/*.cfg
+
+  serve:
+    desc: Run the server on an in-memory store (Git at /<repo>.git, the API at /api/v1)
+    env:
+      PORT: 8080
+      HETCHY_STORE: memory
+      HETCHY_AUTH: none
+    cmds:
+      - go run ./cmd/hetchy

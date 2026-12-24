@@ -1,0 +1,31 @@
+#!/bin/sh
+# gcloud in rootless Podman, for hosts without the Google Cloud CLI (such as a
+# stock Fedora Silverblue), run in place from the checkout; nothing is
+# installed on the host:
+#
+#   scripts/gcloud auth login --no-launch-browser
+#
+# scripts/deploy-gcp uses it when gcloud is not on PATH, and the Git
+# credential helper can call it by its full path. Its configuration and login
+# live in ~/.config/hetchy-gcloud, apart from any other gcloud. The current
+# directory is mounted at the same path, so relative paths work.
+set -eu
+
+image=${HETCHY_GCLOUD_IMAGE:-gcr.io/google.com/cloudsdktool/google-cloud-cli:stable}
+config=${XDG_CONFIG_HOME:-$HOME/.config}/hetchy-gcloud
+mkdir -p "$config"
+
+# A terminal only when there is one: the credential helper reads stdout.
+tty=
+if [ -t 0 ] && [ -t 1 ]; then
+	tty=-t
+fi
+
+# label=disable: mount $PWD and the config directory without relabeling
+# them for SELinux.
+exec podman run --rm -i $tty \
+	--security-opt label=disable \
+	--pull=missing \
+	-v "$config:/root/.config/gcloud" \
+	-v "$PWD:$PWD" -w "$PWD" \
+	"$image" gcloud "$@"

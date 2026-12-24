@@ -1,0 +1,110 @@
+#!/usr/bin/env bash
+# Measure a deployment on a large repository in one go (small pushes and
+# fetches, fresh and warm, and a garbage collection), logging everything to
+# a file:
+#
+#   PROJECT=my-project DOMAIN=example.com scripts/measure-deployed
+#
+# 1. Deploys the checkout (SKIP_DEPLOY=1 skips this).
+# 2. Pushes a new large repository (scripts/scale-test, COMMITS commits,
+#    about 20 minutes at the default), keeping its working directory.
+# 3. Pushes and fetches 200 more commits on a fresh instance (a new
+#    revision, made by changing one environment variable), then again warm.
+# 4. Seven more such pushes, so the repository lists ten packs, then times
+#    the repository's garbage collection (which consolidates above eight)
+#    and records the objects it wrote to the bucket.
+# 5. The 200-commit push and fetch again: warm, then on a fresh instance.
+#
+# Needs what scripts/deploy-gcp and scripts/scale-test need, logged in as
+# the project owner. The generated repository is cached in SRC_CACHE, so a
+# second run does not generate it again.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${GCLOUD:-}" ]; then
+	if command -v gcloud >/dev/null 2>&1; then GCLOUD=gcloud; else GCLOUD=$here/gcloud; fi
+fi
+gcloud() { "$GCLOUD" "$@"; }
+
+: "${PROJECT:?set PROJECT, e.g. my-project}"
+[ -n "${SKIP_DEPLOY:-}" ] || : "${DOMAIN:?set DOMAIN, your Google Workspace domain}"
+export PROJECT DOMAIN=${DOMAIN:-}
+REGION=${REGION:-us-central1}
+SERVICE=${SERVICE:-hetchy}
+BUCKET=${BUCKET:-$PROJECT-repos}
+COMMITS=${COMMITS:-240000}
+SRC_CACHE=${SRC_CACHE:-$HOME/.cache/hetchy-scale}
+stamp=$(date +%Y%m%d-%H%M)
+REPO=${MEASURE_REPO:-scale/m$stamp}
+out=${OUT:-$HOME/hetchy-measure-$stamp}
+
+mkdir -p "$out/tmp" "$SRC_CACHE"
+log=$out/log.md
+exec > >(tee -a "$log") 2>&1
+
+step() { echo; echo "## [$(date +%T)] $*"; echo; }
+
+if [ -z "${SKIP_DEPLOY:-}" ]; then
+	step "deploy $(git -C "$here/.." describe --always --dirty)"
+	"$here/deploy-gcp"
+fi
+
+# The deterministic URL, the one README's credential helper is set up for
+# (describe prints the other, hashed one).
+URL=${MEASURE_URL:-https://$SERVICE-$(gcloud projects describe "$PROJECT" --format='value(projectNumber)').$REGION.run.app}
+git config --get-urlmatch credential.helper "$URL" >/dev/null ||
+	{ echo "no Git credential helper for $URL: set one up as README.md says (step 2)"; exit 1; }
+REMOTE=$URL/$REPO.git
+echo "remote $REMOTE, version $(curl -s "$URL/health" | sed -n 's/^version //p')"
+
+# A new revision, so the next request starts a fresh instance.
+fresh() {
+	step "new revision (fresh instance)"
+	gcloud run services update "$SERVICE" --project "$PROJECT" --region "$REGION" \
+		--update-env-vars "MEASURE_RUN=$(date +%s)" --quiet
+}
+
+# 200 more commits pushed and fetched on top of the kept repository.
+again() {
+	step "200 more commits: $*"
+	AGAIN=$work REMOTE=$REMOTE "$here/scale-test"
+}
+
+step "large push: $COMMITS commits to $REPO"
+TMPDIR=$out/tmp REMOTE=$REMOTE COMMITS=$COMMITS KEEP=1 SRC_CACHE=$SRC_CACHE "$here/scale-test"
+work=$(ls -d "$out"/tmp/hetchy-scale.* | head -1)
+
+fresh
+again "fresh instance"
+again "warm"
+
+for i in 1 2 3 4 5 6 7; do again "small push $i of 7, ahead of the collection"; done
+
+objects() { gcloud storage ls -l -r "gs://$BUCKET/repos/$REPO/" | awk '$3 ~ /^gs:/ {print $3, $1}' | LC_ALL=C sort; }
+
+step "bucket before the collection"
+objects >"$out/before.txt"
+echo "$(wc -l <"$out/before.txt") objects"
+
+step "garbage collection of $REPO"
+token=$(gcloud auth print-identity-token)
+t0=$EPOCHREALTIME
+curl -sS -X POST -H "Authorization: Bearer $token" \
+	"$URL/api/v1/repos/$(printf %s "$REPO" | sed 's|/|%2F|g')/gc"
+echo
+awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN {printf "collection took %.1f s\n", b - a}'
+
+step "objects the collection wrote"
+objects >"$out/after.txt"
+LC_ALL=C join -v 2 "$out/before.txt" "$out/after.txt" | tee "$out/written.txt" |
+	awk '{n++; b += $2} END {printf "%d objects, %.1f MiB\n", n, b / 1048576}'
+echo "manifest:"
+gcloud storage cat "gs://$BUCKET/repos/$REPO/manifest.json"
+echo
+
+again "warm, after the collection"
+fresh
+again "fresh instance, after the collection"
+
+step "done"
+echo "the log is $log"

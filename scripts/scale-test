@@ -1,0 +1,373 @@
+#!/usr/bin/env bash
+# Measure Hetchy at scale, locally: generate a synthetic repository, then
+# push it to the real server (cmd/hetchy) on the devcontainer's GCS
+# emulator, clone it back, push more and fetch it, recording each phase's
+# wall time and the server's peak memory (VmHWM; the server is restarted
+# before each phase so each peak is its own).
+#
+#   COMMITS=50000 FILES_PER_COMMIT=20 scripts/scale-test
+#
+# Objects are roughly COMMITS * (2 * FILES_PER_COMMIT + 2): each changed
+# file brings a blob and, usually, a changed directory tree. Needs the
+# devcontainer's GCS emulator ($STORAGE_EMULATOR_HOST), git, curl, and disk
+# for the repository about three times over (source, emulator, clone).
+#
+# Against a deployment instead, give the repository to push to as REMOTE:
+#
+#   REMOTE=https://hetchy-….run.app/scale/s1.git COMMITS=240000 scripts/scale-test
+#
+# It then needs only git and awk, and Git's credential helper for the host
+# (docs/DEPLOY.md). The repository must not exist yet; use a new name each
+# run. Peak memory is then the service's: Cloud Run's metrics show it.
+#
+# SRC_CACHE=dir keeps the generated repository in dir and reuses it on the
+# next run with the same COMMITS, so servers can be compared on the same
+# repository without generating it again. PHASE_CMD names a command run as
+# "$PHASE_CMD start <phase>" before each phase and "$PHASE_CMD end <phase>"
+# after it, whose output from end is the phase's server memory column (as
+# scripts/compare-gcp uses it, against a server it can ask).
+#
+# SERVER=http-backend runs the same phases against Git's own server, git
+# http-backend over CGI, serving a bare repository on local disk, for the
+# README's comparison. Its memory is the peak of the web server's and its
+# Git processes' summed resident memory, sampled every 100 ms, or the most
+# any one Git process held if that is more (a fetch's processes come and
+# go between samples); it has no live heap. The web server takes in each
+# request whole before handing it to Git, as Go's CGI refuses chunked
+# bodies; that adds a moment to pushes.
+#
+# Against a deployment, KEEP=1 keeps the run's working directory (the
+# source repository and the clone), and AGAIN=that-directory, with the same
+# REMOTE, runs only the two small steps again on top of it: 200 more
+# commits pushed and fetched, in a minute rather than the large push and
+# clone's twenty.
+set -euo pipefail
+
+COMMITS=${COMMITS:-50000}
+FILES_PER_COMMIT=${FILES_PER_COMMIT:-20}
+PATHS=${PATHS:-20000}
+MORE=${MORE:-200}
+PORT=${PORT:-18080}
+BUCKET=${BUCKET:-hetchy-scale}
+REMOTE=${REMOTE:-}
+SRC_CACHE=${SRC_CACHE:-}
+PHASE_CMD=${PHASE_CMD:-}
+SERVER=${SERVER:-hetchy}
+case "$SERVER" in
+hetchy) [ -n "$REMOTE" ] || : "${STORAGE_EMULATOR_HOST:?needs the GCS emulator, or REMOTE}" ;;
+http-backend) [ -z "$REMOTE" ] || { echo "SERVER=http-backend runs locally, without REMOTE"; exit 2; } ;;
+*) echo "SERVER is hetchy or http-backend"; exit 2 ;;
+esac
+KEEP=${KEEP:-}
+AGAIN=${AGAIN:-}
+
+if [ -n "$AGAIN" ]; then
+	[ -n "$REMOTE" ] || { echo "AGAIN needs the REMOTE it was kept from"; exit 2; }
+	[ "$(cat "$AGAIN/remote" 2>/dev/null)" = "$REMOTE" ] ||
+		{ echo "$AGAIN was not kept from a run against $REMOTE"; exit 2; }
+	work=$AGAIN
+	KEEP=1
+else
+	work=$(mktemp -d "${TMPDIR:-/tmp}/hetchy-scale.XXXXXX")
+	[ -z "$REMOTE" ] || echo "$REMOTE" >"$work/remote"
+fi
+
+# drop_bucket empties and deletes the bucket: the emulator deletes only
+# empty buckets, and keeps their objects on its disk.
+drop_bucket() {
+	local api=$STORAGE_EMULATOR_HOST/storage/v1/b/$BUCKET names
+	while names=$(curl -sf "$api/o?maxResults=1000" | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/') &&
+		[ -n "$names" ]; do
+		while read -r n; do
+			curl -s -X DELETE "$api/o/$(printf %s "$n" | sed 's|/|%2F|g')" >/dev/null
+		done <<<"$names"
+	done
+	curl -s -X DELETE "$api" >/dev/null || true
+}
+cleanup() {
+	[ -n "${server:-}" ] && kill "$server" 2>/dev/null || true
+	[ -n "${sampler:-}" ] && kill "$sampler" 2>/dev/null || true
+	if [ -n "$KEEP" ]; then
+		echo "kept $work: AGAIN=$work REMOTE=$REMOTE scripts/scale-test"
+	else
+		rm -rf "$work"
+	fi
+	[ -n "$REMOTE" ] || [ "$SERVER" != hetchy ] || drop_bucket
+}
+trap cleanup EXIT
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+# cgihost serves git http-backend over CGI on $PORT, for SERVER=http-backend.
+cgihost() {
+	mkdir -p "$work/cgihost"
+	cat >"$work/cgihost/main.go" <<'GO'
+// Command cgihost serves the bare repositories under GIT_PROJECT_ROOT with
+// git http-backend, taking in each request body whole first: Go's CGI
+// handler refuses chunked bodies, which Git sends for large pushes.
+package main
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/cgi"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+)
+
+func main() {
+	// On SIGTERM, report the most memory any one of Git's processes held,
+	// as the kernel kept it for the children waited for: a fetch's are
+	// too brief for the script's sampler to catch.
+	term := make(chan os.Signal, 1)
+	signal.Notify(term, syscall.SIGTERM)
+	go func() {
+		<-term
+		var ru syscall.Rusage
+		syscall.Getrusage(syscall.RUSAGE_CHILDREN, &ru)
+		fmt.Fprintf(os.Stderr, "children-maxrss-kb %d\n", ru.Maxrss)
+		os.Exit(0)
+	}()
+	out, err := exec.Command("git", "--exec-path").Output()
+	if err != nil {
+		panic(err)
+	}
+	backend := filepath.Join(strings.TrimSpace(string(out)), "git-http-backend")
+	root := os.Getenv("GIT_PROJECT_ROOT")
+	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength < 0 {
+			f, err := os.CreateTemp(root, "body")
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			defer os.Remove(f.Name())
+			defer f.Close()
+			n, err := io.Copy(f, r.Body)
+			if err == nil {
+				_, err = f.Seek(0, io.SeekStart)
+			}
+			if err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
+			r.Body, r.ContentLength, r.TransferEncoding = f, n, nil
+		}
+		env := []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}
+		if p := r.Header.Get("Git-Protocol"); p != "" {
+			env = append(env, "GIT_PROTOCOL="+p)
+		}
+		(&cgi.Handler{Path: backend, Env: env}).ServeHTTP(w, r)
+	})
+	panic(http.ListenAndServe("127.0.0.1:"+os.Getenv("PORT"), h))
+}
+GO
+	(cd "$work/cgihost" && go mod init cgihost >/dev/null 2>&1 && go build -o "$work/server" .)
+	git init -q --bare -b main "$work/git/scale.git"
+	git -C "$work/git/scale.git" config http.receivepack true
+}
+
+if [ -z "$REMOTE" ]; then
+	echo "building the server"
+	if [ "$SERVER" = hetchy ]; then
+		(cd "$here" && go build -ldflags "-X main.version=$(git describe --always --dirty)" -o "$work/server" ./cmd/hetchy)
+		drop_bucket
+		curl -sf -X POST "$STORAGE_EMULATOR_HOST/storage/v1/b?project=scale" \
+			-H 'Content-Type: application/json' -d "{\"name\":\"$BUCKET\"}" >/dev/null
+	else
+		cgihost
+	fi
+fi
+
+# gen writes a fast-import stream of commits $1..$2 on main: each changes
+# FILES_PER_COMMIT of PATHS files, one line at a time, so blobs delta.
+gen() {
+	awk -v from="$1" -v to="$2" -v per="$FILES_PER_COMMIT" -v paths="$PATHS" '
+	function data(s) { printf "data %d\n%s\n", length(s), s }
+	BEGIN {
+		for (i = from; i <= to; i++) {
+			print "commit refs/heads/main"
+			printf "committer Scale <scale@example.com> %d +0000\n", 1700000000 + i
+			data("commit " i)
+			if (i == from && from > 1) print "from refs/heads/main^0"
+			for (j = 0; j < per; j++) {
+				k = (i * per + j) % paths
+				body = ""
+				for (l = 0; l < 30; l++)
+					body = body sprintf("line %d of file %d, a line that stays the same\n", l, k)
+				body = body sprintf("version %d\n", i)
+				printf "M 100644 inline d%03d/f%05d.txt\n", k % 200, k
+				data(body)
+			}
+			n = i - from + 1
+			if (n % 1000 == 0 || i == to)
+				printf "\r  %d of %d commits (%d%%)", n, to - from + 1, 100 * n / (to - from + 1) > "/dev/stderr"
+		}
+		printf "\n" > "/dev/stderr"
+	}'
+}
+
+# step prints a timestamped heading, so each stage of a long run shows.
+step() { echo "[$(date +%T)] $*"; }
+
+# generate makes the repository of COMMITS commits in $1, packed.
+generate() {
+	git init -q -b main "$1"
+	step "generating $COMMITS commits"
+	local t0
+	t0=$(date +%s)
+	gen 1 "$COMMITS" | git -C "$1" fast-import --quiet
+	echo "  in $(( $(date +%s) - t0 ))s"
+	step "packing as git push would"
+	# Bounded, so that Git itself fits the devcontainer at ten million objects
+	# (unbounded, its delta search for eighteen million was killed for memory).
+	git -C "$1" -c pack.threads=4 -c pack.windowMemory=256m -c pack.deltaCacheSize=128m repack -ad
+}
+
+src=$work/src
+if [ -n "$AGAIN" ]; then
+	step "again, on the source and clone kept in $work"
+elif [ -n "$SRC_CACHE" ]; then
+	cache=$SRC_CACHE/commits-$COMMITS
+	if [ ! -d "$cache/.git" ]; then
+		# Made beside it and renamed once whole, so a run that fails
+		# partway leaves nothing that looks reusable.
+		rm -rf "$cache" "$cache.partial"
+		generate "$cache.partial"
+		mv "$cache.partial" "$cache"
+	else
+		step "reusing the repository of $COMMITS commits in $cache"
+	fi
+	# Commits are added to the copy, borrowing the cache's objects, so the
+	# cache stays as generated.
+	git clone -q --shared --no-checkout "$cache" "$src"
+	made=$cache
+else
+	generate "$src"
+	made=$src
+fi
+if [ -z "$AGAIN" ]; then
+	objects=$(git -C "$made" count-objects -v | awk '/^count|^in-pack/ {n += $2} END {print n}')
+	packsize=$(du -sh "$made/.git/objects/pack" | cut -f1)
+	echo "  $objects objects, $packsize pack"
+fi
+
+start_server() {
+	if [ "$SERVER" = http-backend ]; then
+		# Its own session, so its Git processes are told from the client's.
+		GIT_PROJECT_ROOT=$work/git PORT=$PORT setsid "$work/server" >"$work/server-$1.log" 2>&1 &
+		server=$!
+		echo 0 >"$work/peak"
+		(
+			while :; do
+				cur=$(ps -o rss= --sid "$server" 2>/dev/null | awk '{s += $1} END {print s + 0}')
+				[ "$cur" -gt "$(cat "$work/peak")" ] && echo "$cur" >"$work/peak"
+				sleep 0.1
+			done
+		) &
+		sampler=$!
+		for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$PORT/" && return; sleep 0.1; done
+	else
+		# gctrace reports the live heap after each collection: the peak of
+		# it, against the peak resident memory, separates what the server
+		# keeps from the collector's headroom.
+		GODEBUG=gctrace=1 HETCHY_STORE=gcs HETCHY_BUCKET=$BUCKET HETCHY_AUTH=none PORT=$PORT \
+			"$work/server" >"$work/server-$1.log" 2>&1 &
+		server=$!
+		for _ in $(seq 100); do curl -sf "http://127.0.0.1:$PORT/health" >/dev/null && return; sleep 0.1; done
+	fi
+	echo "server did not start"; cat "$work/server-$1.log"; exit 1
+}
+stop_server() { # prints peak resident MiB, peak live heap MiB, server time, store reads
+	local name=$1 peak live served
+	if [ "$SERVER" = http-backend ]; then
+		kill "$sampler"; wait "$sampler" 2>/dev/null || true; sampler=
+		kill "$server"; wait "$server" 2>/dev/null || true; server=
+		# The larger of the sampled sum and the largest single process.
+		peak=$(cat "$work/peak")
+		one=$(awk '/^children-maxrss-kb/ {print $2}' "$work/server-$name.log")
+		[ "${one:-0}" -gt "$peak" ] && peak=$one
+		echo "$(( peak / 1024 )) MiB | — | — | —"
+		return
+	fi
+	peak=$(awk '/VmHWM/ {print $2}' "/proc/$server/status")
+	kill "$server"; wait "$server" 2>/dev/null || true; server=
+	# gctrace lines read "… A->B->C MB …": C is the live heap after the GC.
+	live=$(grep -o '[0-9]*->[0-9]*->[0-9]* MB' "$work/server-$name.log" |
+		awk -F'->' '{sub(/ MB/, "", $3); if ($3 + 0 > m) m = $3 + 0} END {print m + 0}')
+	# The phase's requests, as the access log has them: the time the server
+	# spent on them (which the client's time includes), and its store reads.
+	# (Its lines are JSON, or key=value; either way, field then number.)
+	served=$(grep -o '"\?\(duration_ms\|store_reads\)"\?[=:][0-9]*' "$work/server-$name.log" |
+		tr -d '"' | tr ':' '=' |
+		awk -F= '$1 == "duration_ms" {t += $2} $1 == "store_reads" {r += $2}
+			END {printf "%.1f s | %d", t / 1000, r}')
+	echo "$(( peak / 1024 )) MiB | $live MiB | $served"
+}
+
+results=()
+phase() { # key, name, command…
+	local key=$1 name=$2; shift 2
+	[ -n "$REMOTE" ] || start_server "$name"
+	[ -z "$PHASE_CMD" ] || $PHASE_CMD start "$key"
+	local t0 s mem="see Cloud Run's metrics | — | see its access log | —"
+	t0=$EPOCHREALTIME
+	step "$name"
+	# Git's progress shows as it runs (the commands ask for it, as it is not
+	# a terminal they write to); the copy is kept to report a failure.
+	if ! "$@" 2>&1 | tee "$work/$name.out"; then
+		echo "$name failed"
+		[ -n "$REMOTE" ] || tail "$work/server-$name.log"
+		exit 1
+	fi
+	s=$(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN {printf "%.1f", b - a}')
+	echo "  took $s s"
+	[ -n "$REMOTE" ] || mem=$(stop_server "$name")
+	if [ -n "$PHASE_CMD" ]; then
+		out=$($PHASE_CMD end "$key")
+		[ -z "$out" ] || mem=$out
+	fi
+	results+=("$(printf '| %s | %s s | %s |' "$name" "$s" "$mem")")
+}
+
+remote=${REMOTE:-http://127.0.0.1:$PORT/scale.git}
+dst=$work/clone
+if [ -z "$AGAIN" ]; then
+	phase push "push ($objects objects, $packsize pack)" git -C "$src" push --progress "$remote" main
+	phase clone "clone" git clone --progress "$remote" "$dst"
+	# A deployed run checks every object, not just that history connects.
+	step "checking the clone"
+	fsck=--connectivity-only
+	[ -z "$REMOTE" ] || fsck=--strict
+	git -C "$dst" fsck "$fsck" --progress
+fi
+step "generating $MORE more commits"
+# Numbered on from the commits there are, so a run AGAIN makes new ones.
+have=$(git -C "$src" rev-list --count main)
+gen $((have + 1)) $((have + MORE)) | git -C "$src" fast-import --quiet
+phase push-more "push $MORE more commits" git -C "$src" push --progress "$remote" main
+phase fetch "fetch them" git -C "$dst" fetch --progress origin
+test "$(git -C "$dst" rev-parse origin/main)" = "$(git -C "$src" rev-parse main)"
+step "checking the clone again"
+git -C "$dst" fsck --connectivity-only --progress
+step "done"
+
+# What was measured: the build that served (from its /health), so a table
+# says which version it belongs to.
+if [ -n "$REMOTE" ]; then
+	served="Hetchy $(curl -s "$(echo "$REMOTE" | sed -E 's#^(https?://[^/]+).*#\1#')/health" | sed -n 's/^version //p') at ${REMOTE%/*}"
+elif [ "$SERVER" = hetchy ]; then
+	served="Hetchy $(cd "$here" && git describe --always --dirty), locally"
+else
+	served="git http-backend, $(git --version), locally"
+fi
+echo
+echo "Served by $served, $(date -u +%Y-%m-%dT%H:%MZ):"
+echo
+echo "| Phase | Time | Server peak memory | Peak live heap | Server time | Store reads |"
+echo "|---|---|---|---|---|---|"
+printf '%s\n' "${results[@]}"

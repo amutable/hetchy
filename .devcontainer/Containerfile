@@ -1,0 +1,33 @@
+FROM docker.io/library/golang:1.27-trixie
+
+# Task (taskfile.dev), pinned and checksum-verified.
+ARG TASK_VERSION=v3.55.0
+ARG TASK_SHA256_AMD64=82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03
+ARG TASK_SHA256_ARM64=6dadcfe592c04b1ac4cbb3175cf4388a61e01359ce699164a2ddf441a50d36db
+RUN set -eux; \
+    arch="$(dpkg --print-architecture)"; \
+    case "$arch" in \
+      amd64) sha="$TASK_SHA256_AMD64" ;; \
+      arm64) sha="$TASK_SHA256_ARM64" ;; \
+      *) echo "unsupported arch $arch" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL -o /tmp/task.tar.gz "https://github.com/go-task/task/releases/download/${TASK_VERSION}/task_linux_${arch}.tar.gz"; \
+    echo "${sha}  /tmp/task.tar.gz" | sha256sum -c -; \
+    tar -xzf /tmp/task.tar.gz -C /usr/local/bin task; \
+    rm /tmp/task.tar.gz
+
+# TLA+ tools (TLC model checker) for the specs in specs/. The SHA-256 is the
+# one GitHub lists for the release's file.
+ARG TLA_VERSION=v1.8.0
+ARG TLA_SHA256=146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends default-jre-headless; \
+    rm -rf /var/lib/apt/lists/*; \
+    mkdir -p /opt/tla; \
+    curl -fsSL -o /opt/tla/tla2tools.jar "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"; \
+    echo "${TLA_SHA256}  /opt/tla/tla2tools.jar" | sha256sum -c -
+ENV TLA2TOOLS=/opt/tla/tla2tools.jar
+
+RUN useradd --uid 1000 --create-home --shell /bin/bash dev \
+    && mkdir -p /go/pkg /go/bin && chown -R dev:dev /go

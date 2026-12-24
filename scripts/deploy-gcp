@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+# Deploy Hetchy to Google Cloud Run, as docs/DEPLOY.md describes. Safe to run
+# again: it creates what is missing and updates the rest.
+#
+#   PROJECT=my-project DOMAIN=example.com scripts/deploy-gcp
+#
+# To deploy a release that changes the bucket's format, emptying it:
+#
+#   PROJECT=my-project DOMAIN=example.com \
+#     EMPTY_BUCKET=my-project-repos scripts/deploy-gcp
+#
+# Needs rootless podman, git and curl, which a stock Fedora Silverblue has.
+# gcloud is used if it is on PATH; otherwise scripts/gcloud runs it in
+# Podman, so nothing is installed on the host. Run it from the repository
+# root, logged in as a project owner (scripts/gcloud auth login
+# --no-launch-browser).
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${GCLOUD:-}" ]; then
+	if command -v gcloud >/dev/null 2>&1; then GCLOUD=gcloud; else GCLOUD=$here/gcloud; fi
+fi
+gcloud() { "$GCLOUD" "$@"; }
+
+: "${PROJECT:?set PROJECT, e.g. my-project}"
+: "${DOMAIN:?set DOMAIN, your Google Workspace domain}"
+REGION=${REGION:-us-central1}
+SERVICE=${SERVICE:-hetchy}
+BUCKET=${BUCKET:-$PROJECT-repos}
+VERSION=${VERSION:-$(git describe --always --dirty)}
+# The instance's memory, in MiB: Hetchy sizes its caches and limits as
+# shares of it (GOMEMLIMIT, set to 80%: Cloud Run counts memory the Go
+# heap does not, and at 90% a large push crossed 512 MiB). The largest
+# object a push may hold is an eighth of GOMEMLIMIT: 102 MiB at the default
+# 1024, above GitHub's 100 MiB. 512 serves any number of objects too, with
+# objects up to 51 MiB. CONCURRENCY bounds the requests one
+# instance serves at once, each needing some tens of MiB of its own.
+MEMORY_MIB=${MEMORY_MIB:-1024}
+CPU=${CPU:-1}
+CONCURRENCY=${CONCURRENCY:-8}
+# MAX_INSTANCES caps how many instances the service may run, and so what
+# any load, an attack included, can cost: at most this many instances,
+# for every hour they run.
+MAX_INSTANCES=${MAX_INSTANCES:-4}
+# ALLOW_EMAILS admits more accounts besides DOMAIN's, comma-separated: the
+# service accounts of other services that call Hetchy. Each deploy sets the
+# whole list, so give the same ones each time.
+ALLOW_EMAILS=${ALLOW_EMAILS:-}
+# EMPTY_BUCKET, set to the bucket's name, deletes every repository in it
+# once the new revision serves: for a release that changes the bucket's
+# format (it has no migrations). It must name the bucket, not just be set,
+# so that a run against the wrong project cannot empty it.
+EMPTY_BUCKET=${EMPTY_BUCKET:-}
+if [ -n "$EMPTY_BUCKET" ] && [ "$EMPTY_BUCKET" != "$BUCKET" ]; then
+	echo "EMPTY_BUCKET=$EMPTY_BUCKET does not name this deployment's bucket, $BUCKET; nothing was done" >&2
+	exit 1
+fi
+
+g() { gcloud --project "$PROJECT" --quiet "$@"; }
+step() { printf '\n== %s\n' "$*"; }
+
+PROJECT_NUMBER=$(g projects describe "$PROJECT" --format='value(projectNumber)')
+URL=https://$SERVICE-$PROJECT_NUMBER.$REGION.run.app
+SA=$SERVICE@$PROJECT.iam.gserviceaccount.com
+GC_SA=$SERVICE-gc@$PROJECT.iam.gserviceaccount.com
+REGISTRY=$REGION-docker.pkg.dev
+IMAGE=$REGISTRY/$PROJECT/$SERVICE/$SERVICE:$VERSION
+
+step "APIs"
+g services enable run.googleapis.com artifactregistry.googleapis.com \
+	cloudscheduler.googleapis.com storage.googleapis.com iam.googleapis.com
+
+step "Bucket gs://$BUCKET"
+g storage buckets describe "gs://$BUCKET" >/dev/null 2>&1 ||
+	g storage buckets create "gs://$BUCKET" --location="$REGION" --uniform-bucket-level-access
+
+step "Service accounts"
+g iam service-accounts describe "$SA" >/dev/null 2>&1 ||
+	g iam service-accounts create "$SERVICE" --display-name="Hetchy server"
+g iam service-accounts describe "$GC_SA" >/dev/null 2>&1 ||
+	g iam service-accounts create "$SERVICE-gc" --display-name="Hetchy garbage collection"
+g storage buckets add-iam-policy-binding "gs://$BUCKET" \
+	--member="serviceAccount:$SA" --role=roles/storage.objectUser >/dev/null
+# Read-only access to the bucket's settings, so Hetchy can log at startup
+# whether soft delete keeps (and bills) deleted objects.
+g storage buckets add-iam-policy-binding "gs://$BUCKET" \
+	--member="serviceAccount:$SA" --role=roles/storage.legacyBucketReader >/dev/null
+
+step "Artifact Registry repository $SERVICE"
+g artifacts repositories describe "$SERVICE" --location="$REGION" >/dev/null 2>&1 ||
+	g artifacts repositories create "$SERVICE" --repository-format=docker --location="$REGION"
+
+step "Image $IMAGE (built locally with podman)"
+podman build -f Containerfile --platform linux/amd64 --build-arg VERSION="$VERSION" \
+	--build-arg REVISION="$(git rev-parse HEAD)" -t "$IMAGE" .
+gcloud auth print-access-token | podman login -u oauth2accesstoken --password-stdin "$REGISTRY"
+podman push "$IMAGE"
+
+step "Cloud Run service $SERVICE"
+# In the working directory, not /tmp: scripts/gcloud runs gcloud in a
+# container that sees only $PWD (and its own configuration).
+env_file=$(mktemp "$PWD/.hetchy-env.XXXXXX")
+trap 'rm -f "$env_file"' EXIT
+cat >"$env_file" <<EOF
+HETCHY_STORE: gcs
+HETCHY_BUCKET: "$BUCKET"
+HETCHY_AUTH: google
+HETCHY_AUTH_AUDIENCES: "32555940559.apps.googleusercontent.com,$URL"
+HETCHY_AUTH_DOMAINS: "$DOMAIN"
+HETCHY_AUTH_EMAILS: "$GC_SA${ALLOW_EMAILS:+,$ALLOW_EMAILS}"
+HETCHY_MAX_API_BODY: "1073741824"
+GOMEMLIMIT: "$((MEMORY_MIB * 8 / 10))MiB"
+EOF
+g run deploy "$SERVICE" \
+	--image "$IMAGE" \
+	--region "$REGION" \
+	--use-http2 \
+	--no-invoker-iam-check \
+	--service-account "$SA" \
+	--env-vars-file "$env_file" \
+	--memory "${MEMORY_MIB}Mi" --cpu "$CPU" --concurrency "$CONCURRENCY" \
+	--max-instances "$MAX_INSTANCES" --timeout 3600
+
+if [ -n "$EMPTY_BUCKET" ]; then
+	# After the deploy, so the revision that wrote the old format no longer
+	# takes requests; a request it was still serving could write a few
+	# objects back, which the new revision would refuse to read; run
+	# again if so.
+	step "Emptying gs://$BUCKET"
+	if [ -n "$(g storage ls "gs://$BUCKET/" | head -1)" ]; then
+		g storage rm --recursive "gs://$BUCKET/**"
+	else
+		echo "already empty"
+	fi
+fi
+
+step "Cloud Scheduler job $SERVICE-gc"
+job=(--location "$REGION" --schedule='17 3 * * *' --http-method=POST
+	--uri="$URL/api/v1/gc" --oidc-service-account-email="$GC_SA"
+	--oidc-token-audience="$URL" --attempt-deadline=30m)
+if g scheduler jobs describe "$SERVICE-gc" --location "$REGION" >/dev/null 2>&1; then
+	g scheduler jobs update http "$SERVICE-gc" "${job[@]}"
+else
+	g scheduler jobs create http "$SERVICE-gc" "${job[@]}"
+fi
+
+step "Checks"
+code() { curl -s -o /dev/null -w '%{http_code}' "$@"; }
+check() { # want, what, curl args…
+	local want=$1 what=$2 got
+	shift 2
+	got=$(code "$@")
+	if [ "$got" = "$want" ]; then echo "ok    $what ($got)"; else echo "FAIL  $what: $got, want $want"; fi
+}
+check 200 "health check, no credentials" "$URL/health"
+check 401 "API without credentials" -X POST "$URL/api/v1/gc"
+# Admitted, and the repository does not exist: 404 proves the token passed.
+check 404 "API with your token" -H "Authorization: Bearer $(gcloud auth print-identity-token)" \
+	"$URL/api/v1/repos/no-such-repo/resolve?rev=HEAD"
+cat <<EOF
+
+Deployed $IMAGE
+Service:  $URL
+Bucket:   gs://$BUCKET
+Admitted: accounts of $DOMAIN, and $GC_SA${ALLOW_EMAILS:+,$ALLOW_EMAILS}
+
+Clone with:  git clone $URL/<team>/<project>.git
+(after the credential helper setup in docs/DEPLOY.md, step 4)
+EOF

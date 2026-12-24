@@ -1,0 +1,16 @@
+{
+  "name": "hetchy",
+  "dockerComposeFile": "compose.yaml",
+  "service": "app",
+  "workspaceFolder": "/workspaces/hetchy",
+  "remoteUser": "root",
+  "forwardPorts": [8080],
+  "portsAttributes": {
+    "8080": { "label": "Git server (HTTP)", "protocol": "http" }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["task.vscode-task"]
+    }
+  }
+}

@@ -1,0 +1,56 @@
+#!/bin/sh
+# Print the licenses and notices of all the software linked into the hetchy
+# binary, as those licenses ask of whoever distributes it:
+#
+#   scripts/third-party-notices > THIRD-PARTY-NOTICES
+#
+# It covers Go itself, and each module with a package in the binary: the
+# license, notice and patent files of the module, and of any directory
+# between it and a linked package (code a module has taken from elsewhere).
+# It fails if a module has no license file, so none ships unnoticed. Set
+# GOOS and GOARCH to those of the binary; needs only Go and a POSIX shell.
+set -eu
+cd "$(dirname "$0")/.."
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# Prints the license files of directory $1, titled as $2.
+texts() {
+	for f in "$1"/*; do
+		case $(basename "$f" | tr '[:lower:]' '[:upper:]') in
+		*.GO) continue ;;
+		LICENSE* | LICENCE* | COPYING* | NOTICE* | PATENTS*) ;;
+		*) continue ;;
+		esac
+		[ -f "$f" ] || continue
+		printf '\n%s\n%s: %s\n%s\n\n' "$rule" "$2" "$(basename "$f")" "$rule"
+		cat "$f"
+		echo
+	done
+}
+rule=================================================================================
+
+go list -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}	{{.Version}}	{{.Dir}}	{{$.Dir}}{{end}}{{end}}' \
+	./cmd/hetchy >"$tmp/packages"
+[ -s "$tmp/packages" ] || { echo "no linked modules found" >&2; exit 1; }
+
+# Each directory from a linked package up to its module's root, once.
+while IFS='	' read -r path version root dir; do
+	while :; do
+		printf '%s\t%s\t%s\t%s\n' "$path" "$version" "$root" "$dir"
+		[ "$dir" != "$root" ] || break
+		dir=$(dirname "$dir")
+	done
+done <"$tmp/packages" | LC_ALL=C sort -u >"$tmp/dirs"
+
+echo "Hetchy includes the following third-party software."
+texts "$(go env GOROOT)" "Go ($(go env GOVERSION))"
+while IFS='	' read -r path version root dir; do
+	texts "$dir" "$path${dir#"$root"} $version" >"$tmp/text"
+	if [ "$dir" = "$root" ] && ! grep -q -i -E ': (licen[sc]e|copying)' "$tmp/text"; then
+		echo "$path $version has no license file" >&2
+		exit 1
+	fi
+	cat "$tmp/text"
+done <"$tmp/dirs"

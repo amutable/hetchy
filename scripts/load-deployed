@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# Put a deployment under a team's load, and report how each kind of request
+# fared: incremental fetches and small pushes on a large repository, clones
+# of a small one, and a flood of unauthenticated requests, all at once.
+#
+#   KEPT=/tmp/hetchy-scale.XXXXXX scripts/load-deployed
+#
+# KEPT is the directory a run of `KEEP=1 REMOTE=… scripts/scale-test` kept
+# against the deployment: its source repository, its clone, and the
+# repository's URL. Before the load, MORE commits are pushed to the large
+# repository's main, for the fetchers to fetch.
+#
+#   FETCHERS  incremental fetches of main, each from its own copy of the
+#             kept clone (sharing its objects), default 16
+#   PUSHERS   pushes of COMMITS_EACH commits, each to a branch of its own
+#             on the large repository, default 4
+#   CLONES    clones of CLONE_URL (a smaller repository; none without it),
+#             default 4: from a laptop, a clone of the large repository
+#             measures the laptop's connection, not the service
+#   FLOOD     unauthenticated requests, PARALLEL at a time, default 1000, 64
+#
+# Run it near the service (a VM in its region) to measure the service
+# rather than the connection; from a laptop it shows how a team's requests
+# fare over the internet. What the service did (its time, store reads,
+# refusals) is in its access log; the command to read it is printed last.
+set -euo pipefail
+
+: "${KEPT:?set KEPT, a directory scale-test kept (KEEP=1) against the deployment}"
+REMOTE=$(cat "$KEPT/remote")
+FETCHERS=${FETCHERS:-16}
+PUSHERS=${PUSHERS:-4}
+CLONES=${CLONES:-4}
+CLONE_URL=${CLONE_URL:-}
+FLOOD=${FLOOD:-1000}
+PARALLEL=${PARALLEL:-64}
+MORE=${MORE:-200}
+COMMITS_EACH=${COMMITS_EACH:-20}
+[ -n "$CLONE_URL" ] || CLONES=0
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/hetchy-load.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+step() { echo "[$(date +%T)] $*"; }
+stamp=$(date +%s)
+
+# commits writes a fast-import stream of $2 commits on branch $1, on top
+# of main, each changing one file of its own: small pushes, as a team's.
+commits() {
+	awk -v ref="$1" -v n="$2" -v tag="$3" '
+	function data(s) { printf "data %d\n%s\n", length(s), s }
+	BEGIN {
+		for (i = 1; i <= n; i++) {
+			print "commit " ref
+			printf "committer Load <load@example.com> %d +0000\n", 1800000000 + i
+			data("load " tag " " i)
+			if (i == 1) print "from refs/heads/main^0"
+			printf "M 100644 inline load/%s.txt\n", tag
+			data("change " i " by " tag "\n")
+		}
+	}'
+}
+
+src=$KEPT/src
+step "pushing $MORE commits to main, for the fetchers"
+commits refs/heads/main "$MORE" "main-$stamp" | git -C "$src" fast-import --quiet
+git -C "$src" push -q "$REMOTE" main
+
+step "preparing $FETCHERS fetchers and $PUSHERS pushers"
+for i in $(seq "$FETCHERS"); do
+	git clone -q --shared --no-checkout "$KEPT/clone" "$work/fetch$i"
+	git -C "$work/fetch$i" remote set-url origin "$REMOTE"
+done
+for i in $(seq "$PUSHERS"); do
+	git clone -q --shared --no-checkout "$src" "$work/push$i"
+	commits "refs/heads/load/$stamp-$i" "$COMMITS_EACH" "$stamp-$i" |
+		git -C "$work/push$i" fast-import --quiet
+done
+
+# run records how one client fared: kind, number, then the command.
+run() {
+	local kind=$1 i=$2 t0 rc=0
+	shift 2
+	t0=$EPOCHREALTIME
+	"$@" >"$work/$kind$i.out" 2>&1 || rc=$?
+	awk -v a="$t0" -v b="$EPOCHREALTIME" -v rc="$rc" 'BEGIN {printf "%.1f %d\n", b - a, rc}' >"$work/$kind$i.result"
+}
+
+step "load: $FETCHERS fetches, $PUSHERS pushes, $CLONES clones and $FLOOD unauthenticated requests, at once"
+t0=$EPOCHREALTIME
+clients=()
+for i in $(seq "$FETCHERS"); do run fetch "$i" git -C "$work/fetch$i" fetch -q origin main & clients+=($!); done
+for i in $(seq "$PUSHERS"); do
+	run push "$i" git -C "$work/push$i" push -q "$REMOTE" "refs/heads/load/$stamp-$i" & clients+=($!)
+done
+for i in $(seq "$CLONES"); do run clone "$i" git clone -q --no-checkout "$CLONE_URL" "$work/clone$i" & clients+=($!); done
+base=${REMOTE%.git}
+(seq "$FLOOD" | xargs -P "$PARALLEL" -I{} curl -s -o /dev/null -w "%{http_code}\n" \
+	"$base.git/info/refs?service=git-upload-pack" >"$work/flood.codes") &
+clients+=($!)
+wait "${clients[@]}"
+secs=$(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN {printf "%.1f", b - a}')
+
+# report summarises a kind: how many, succeeded, refused as busy, failed
+# otherwise, and the median and longest time.
+report() {
+	local kind=$1 n=$2 label=$3 ok=0 busy=0 other=0 f
+	[ "$n" -gt 0 ] || return 0
+	for f in "$work/$kind"*.result; do
+		if [ "$(cut -d' ' -f2 "$f")" = 0 ]; then ok=$((ok + 1))
+		elif grep -q "this server is busy" "${f%.result}.out"; then busy=$((busy + 1))
+		else other=$((other + 1)); fi
+	done
+	cut -d' ' -f1 "$work/$kind"*.result | sort -n |
+		awk -v k="$label" -v n="$n" -v ok="$ok" -v busy="$busy" -v other="$other" '
+		{t[NR] = $1} END {printf "| %s | %d | %d | %d | %d | %.1f s | %.1f s |\n", k, n, ok, busy, other, t[int((NR + 1) / 2)], t[NR]}'
+}
+
+served=$(curl -s "$(echo "$REMOTE" | sed -E 's#^(https?://[^/]+).*#\1#')/health" | sed -n 's/^version //p')
+echo
+echo "Served by Hetchy $served at ${REMOTE%/*}, $(date -u -d "@$stamp" +%Y-%m-%dT%H:%MZ);" \
+	"the access log's lines carry its revision (CPU and memory)."
+echo "All at once, $secs s from first to last:"
+echo
+echo "| Requests | Sent | Succeeded | Refused as busy | Failed otherwise | Median | Longest |"
+echo "|---|---|---|---|---|---|---|"
+report fetch "$FETCHERS" "fetches of $MORE commits"
+report push "$PUSHERS" "pushes of $COMMITS_EACH commits"
+report clone "$CLONES" "clones"
+echo
+echo "Unauthenticated, by status (all 401 on a deployment with authentication on):" \
+	"$(sort "$work/flood.codes" | uniq -c | awk '{printf "%s%s × %s", sep, $1, $2; sep = ", "}')."
+for kind in fetch push clone; do
+	for f in "$work/$kind"*.result; do
+		[ -e "$f" ] || continue
+		if [ "$(cut -d' ' -f2 "$f")" != 0 ] && ! grep -q "this server is busy" "${f%.result}.out"; then
+			echo "first failure ($kind): $(tail -3 "${f%.result}.out")"
+			break 2
+		fi
+	done
+done
+echo
+echo "What the service did (its time and store reads per request, refusals):"
+echo "  scripts/gcloud logging read 'resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"hetchy\" AND jsonPayload.msg=\"request\" AND NOT jsonPayload.path=\"/health\"' --project ${PROJECT:-PROJECT} --freshness=30m --format='table(timestamp, jsonPayload.version, jsonPayload.revision, labels.instanceId, jsonPayload.path, jsonPayload.status, jsonPayload.duration_ms, jsonPayload.store_reads, jsonPayload.store_read_ms)'"
+echo "how the fetches' time divided between their stages:"
+echo "  scripts/gcloud logging read 'resource.type=\"cloud_run_revision\" AND resource.labels.service_name=\"hetchy\" AND jsonPayload.msg=\"fetch\"' --project ${PROJECT:-PROJECT} --freshness=30m --format='table(timestamp, labels.instanceId, jsonPayload.objects, jsonPayload.commits_ms, jsonPayload.client_trees_ms, jsonPayload.new_trees_ms, jsonPayload.write_ms)'"
+echo "and the instances' resources: the first query with jsonPayload.msg=\"resources\" (cpus, gomaxprocs, container_memory_mib, gomemlimit_mib)"
+echo "and the instances and their memory in Cloud Run's metrics, for $(date -d "@$stamp" +%H:%M) onwards."

@@ -1,0 +1,18 @@
+# Builds the standalone server image from the root Containerfile with Cloud
+# Build (gcloud builds submit --config cloudbuild.yaml); see docs/DEPLOY.md.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    env: [DOCKER_BUILDKIT=1] # sets the platforms the Containerfile builds on and for
+    args:
+      - build
+      - --file=Containerfile
+      - --build-arg=VERSION=${_VERSION}
+      - --tag=${_IMAGE}
+      - .
+images:
+  - ${_IMAGE}
+substitutions:
+  _IMAGE: us-central1-docker.pkg.dev/${PROJECT_ID}/hetchy/hetchy:latest
+  _VERSION: dev
+options:
+  dynamicSubstitutions: true

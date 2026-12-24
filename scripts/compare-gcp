@@ -1,0 +1,185 @@
+#!/usr/bin/env bash
+# Compare Hetchy on Cloud Run with a traditional Git server on GCP, on the
+# same repository from the same machine: scripts/scale-test against each,
+# one after the other, and the two tables side by side.
+#
+#   PROJECT=my-project HOST=https://hetchy-….run.app scripts/compare-gcp
+#
+# The traditional server is Git's own git-http-backend under Apache, on a
+# Compute Engine VM (MACHINE, default e2-standard-2) with a persistent disk,
+# in ZONE (default us-central1-a, beside the Cloud Run service). Before the
+# clone it runs `git repack -adb`, as a real server's maintenance would, so
+# its clone has reachability bitmaps. Its memory is the peak of the Git
+# processes serving each phase; Hetchy's is in Cloud Run's metrics.
+#
+# The VM accepts HTTP only from ALLOW (default: this machine's public
+# address) and is deleted, with its disk and firewall rule, when the script
+# ends (KEEP=1 keeps them). It costs about what an e2-standard-2 and its
+# disk cost for the hour or two this takes.
+#
+# Needs what scripts/scale-test does against a deployment (Git's credential
+# helper for HOST, see the README), and gcloud signed in as a project
+# owner (scripts/gcloud runs it in Podman if it is not installed).
+# COMMITS (default 240000, about ten million objects) and SRC_CACHE
+# (default ~/.cache/hetchy-scale) are passed to scripts/scale-test, which
+# generates the repository once and reuses it.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${GCLOUD:-}" ]; then
+	if command -v gcloud >/dev/null 2>&1; then GCLOUD=gcloud; else GCLOUD=$here/gcloud; fi
+fi
+gcloud() { "$GCLOUD" "$@"; }
+
+: "${PROJECT:?set PROJECT, e.g. my-project}"
+: "${HOST:?set HOST, the Hetchy service URL}"
+ZONE=${ZONE:-us-central1-a}
+MACHINE=${MACHINE:-e2-standard-2}
+DISK_GB=${DISK_GB:-50}
+VM=${VM:-hetchy-compare-git}
+RULE=$VM-http
+export COMMITS=${COMMITS:-240000}
+export SRC_CACHE=${SRC_CACHE:-$HOME/.cache/hetchy-scale}
+ALLOW=${ALLOW:-$(curl -fsS https://checkip.amazonaws.com)}
+
+step() { echo "[$(date +%T)] $*"; }
+logs=$(mktemp -d "${TMPDIR:-/tmp}/hetchy-compare.XXXXXX")
+# gcloud may run in Podman, which sees only the current directory: the
+# startup script it uploads is written here.
+startup=$PWD/.hetchy-compare-startup.sh
+
+cleanup() {
+	rm -f "$startup"
+	if [ "${KEEP:-}" = 1 ]; then
+		echo "kept: VM $VM and firewall rule $RULE (delete them when done)"
+		return
+	fi
+	step "deleting the VM, its disk and the firewall rule"
+	gcloud compute instances delete "$VM" --project "$PROJECT" --zone "$ZONE" --quiet --delete-disks=all >/dev/null 2>&1 || true
+	gcloud compute firewall-rules delete "$RULE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+}
+trap cleanup EXIT
+
+cat >"$startup" <<'EOF'
+#!/bin/sh
+# Git's git-http-backend under Apache, as Git's documentation sets it up,
+# with a repository r.git anyone allowed in may push to, and three CGI
+# scripts for the comparison: ready, repack, and peak (the peak resident
+# memory of Git's processes since the last read).
+set -e
+apt-get update -q
+apt-get install -y -q apache2 git
+mkdir -p /srv/git /usr/local/lib/compare /run/compare
+git init -q --bare /srv/git/r.git
+git -C /srv/git/r.git config http.receivepack true
+chown -R www-data /srv/git
+echo 0 >/run/compare/peak
+chown www-data /run/compare/peak
+
+cat >/etc/apache2/conf-available/git.conf <<'CONF'
+SetEnv GIT_PROJECT_ROOT /srv/git
+SetEnv GIT_HTTP_EXPORT_ALL
+ScriptAlias /git/ /usr/lib/git-core/git-http-backend/
+ScriptAlias /ctl/ /usr/local/lib/compare/
+# Debian's Apache refuses every directory not granted.
+<Directory "/usr/lib/git-core">
+	Options +ExecCGI
+	Require all granted
+</Directory>
+<Directory "/usr/local/lib/compare">
+	Options +ExecCGI
+	Require all granted
+</Directory>
+LimitRequestBody 0
+Timeout 3600
+CONF
+
+cat >/usr/local/lib/compare/ready <<'CGI'
+#!/bin/sh
+printf 'Content-Type: text/plain\n\nready\n'
+CGI
+cat >/usr/local/lib/compare/repack <<'CGI'
+#!/bin/sh
+printf 'Content-Type: text/plain\n\n'
+start=$(date +%s.%N)
+git -C /srv/git/r.git repack -adb --quiet 2>&1
+echo "repacked in $(echo "$(date +%s.%N) - $start" | bc) s"
+CGI
+cat >/usr/local/lib/compare/peak <<'CGI'
+#!/bin/sh
+printf 'Content-Type: text/plain\n\n'
+cat /run/compare/peak
+echo 0 >/run/compare/peak
+CGI
+chmod +x /usr/local/lib/compare/*
+
+# The sampler: the summed resident memory of Git's processes, every 200 ms,
+# kept at its peak in /run/compare/peak.
+cat >/usr/local/lib/compare-sampler <<'SH'
+#!/bin/sh
+while :; do
+	# (A process's name is cut to 15 characters: git-http-backen.)
+	cur=$(ps -C git,git-http-backen -o rss= | awk '{s += $1} END {print s + 0}')
+	m=$(cat /run/compare/peak 2>/dev/null || echo 0)
+	[ "$cur" -gt "$m" ] && echo "$cur" >/run/compare/peak
+	sleep 0.2
+done
+SH
+chmod +x /usr/local/lib/compare-sampler
+nohup /usr/local/lib/compare-sampler >/dev/null 2>&1 &
+
+apt-get install -y -q bc
+a2enmod -q cgi
+a2enconf -q git
+systemctl restart apache2
+EOF
+
+step "Compute Engine API"
+gcloud services enable compute.googleapis.com --project "$PROJECT"
+
+step "firewall rule $RULE: HTTP from $ALLOW only"
+gcloud compute firewall-rules create "$RULE" --project "$PROJECT" --network default \
+	--allow tcp:80 --source-ranges "$ALLOW/32" --target-tags "$VM" --quiet >/dev/null
+
+step "VM $VM ($MACHINE, ${DISK_GB} GB balanced disk) in $ZONE"
+gcloud compute instances create "$VM" --project "$PROJECT" --zone "$ZONE" \
+	--machine-type "$MACHINE" --image-family debian-13 --image-project debian-cloud \
+	--boot-disk-size "${DISK_GB}GB" --boot-disk-type pd-balanced --tags "$VM" \
+	--metadata-from-file startup-script="$(basename "$startup")" --quiet >/dev/null
+ip=$(gcloud compute instances describe "$VM" --project "$PROJECT" --zone "$ZONE" \
+	--format='value(networkInterfaces[0].accessConfigs[0].natIP)')
+vm=http://$ip
+
+step "waiting for Git on $vm"
+for _ in $(seq 120); do
+	curl -fsS --max-time 5 "$vm/ctl/ready" >/dev/null 2>&1 && break
+	sleep 5
+done
+curl -fsS "$vm/ctl/ready" >/dev/null || { echo "the VM did not come up"; exit 1; }
+
+# The phase hook for the VM: repack before the clone, and each phase's peak
+# memory after it.
+hook=$logs/vm-phase
+cat >"$hook" <<EOF
+#!/bin/sh
+case "\$1 \$2" in
+"start clone") curl -fsS --max-time 3600 "$vm/ctl/repack" | sed 's/^/  /' ;;
+start*) curl -fsS "$vm/ctl/peak" >/dev/null ;;
+end*) echo "\$(( \$(curl -fsS "$vm/ctl/peak") / 1024 )) MiB | — | — | —" ;;
+esac
+EOF
+chmod +x "$hook"
+
+step "the traditional server: git-http-backend on $MACHINE"
+REMOTE=$vm/git/r.git PHASE_CMD=$hook "$here/scale-test" 2>&1 | tee "$logs/vm.log"
+
+name=scale/compare-$(date +%Y%m%d-%H%M%S)
+step "Hetchy on Cloud Run: $HOST/$name.git"
+REMOTE=$HOST/$name.git "$here/scale-test" 2>&1 | tee "$logs/hetchy.log"
+
+echo
+echo "## git-http-backend, $MACHINE, persistent disk"
+grep '^|' "$logs/vm.log"
+echo
+echo "## Hetchy, Cloud Run + GCS (peak memory: Cloud Run's metrics for $(date +%H:%M) and before)"
+grep '^|' "$logs/hetchy.log"

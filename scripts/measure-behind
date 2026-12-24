@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+# Measure, on the deployment, a fetch by a client whose last fetch was 200
+# commits before the end of the large push: its history to walk lies in the
+# large pack, which is what the commit graph is for (backlog item 1). Run it
+# on a repository scripts/measure-deployed pushed:
+#
+#   PROJECT=my-project MEASURE_REPO=scale/m20261206-2032 scripts/measure-behind
+#
+# Without MEASURE_REPO it takes the repository of the newest
+# ~/hetchy-measure-*/ run that kept its clone. The old commit comes from the
+# generated source in SRC_CACHE (what the large push sent), so no clone is
+# needed. It runs the fetch on a fresh instance alone, then 16 at once on
+# fresh instances, then alone on a warm one. Each fetch is Git's own request
+# (protocol v2: want the branch's tip, have the old commit, done), sent with
+# curl and its pack counted and dropped. The log goes to
+# ~/hetchy-measure-behind-<time>.md.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ -z "${GCLOUD:-}" ]; then
+	if command -v gcloud >/dev/null 2>&1; then GCLOUD=gcloud; else GCLOUD=$here/gcloud; fi
+fi
+gcloud() { "$GCLOUD" "$@"; }
+
+: "${PROJECT:?set PROJECT, e.g. my-project}"
+REGION=${REGION:-us-central1}
+SERVICE=${SERVICE:-hetchy}
+COMMITS=${COMMITS:-240000}
+BEHIND=${BEHIND:-200}
+SRC_CACHE=${SRC_CACHE:-$HOME/.cache/hetchy-scale}
+
+if [ -n "${MEASURE_REMOTE:-}" ]; then
+	remote=$MEASURE_REMOTE
+else
+	if [ -n "${MEASURE_REPO:-}" ]; then
+		repo=$MEASURE_REPO
+	else
+		kept=$(ls -d "$HOME"/hetchy-measure-*/tmp/hetchy-scale.*/remote 2>/dev/null | sort | tail -1)
+		[ -n "$kept" ] || { echo "set MEASURE_REPO to the repository measure-deployed pushed, e.g. MEASURE_REPO=scale/m20261206-2032" >&2; exit 1; }
+		repo=$(sed -E 's#^https?://[^/]+/##; s#\.git$##' "$kept")
+	fi
+	url=https://$SERVICE-$(gcloud projects describe "$PROJECT" --format='value(projectNumber)').$REGION.run.app
+	remote=$url/$repo.git
+fi
+
+src=$SRC_CACHE/commits-$COMMITS
+[ -d "$src/.git" ] || { echo "no generated source in $src: set SRC_CACHE, or COMMITS to the large push's" >&2; exit 1; }
+format=$(git -C "$src" rev-parse --show-object-format)
+# The commit BEHIND before the end of the large push (its history is linear).
+old=$(git -C "$src" rev-parse "HEAD~$BEHIND")
+
+log=$HOME/hetchy-measure-behind-$(date +%Y%m%d-%H%M).md
+exec > >(tee -a "$log") 2>&1
+step() { echo; echo "## [$(date +%T)] $*"; echo; }
+
+echo "remote $remote"
+echo "client's last commit: $old, $BEHIND before the large push's end"
+
+# The password Git's credential helper gives for the remote (a Google ID
+# token), and the branch's tip.
+token=$(printf 'url=%s\n\n' "$remote" | git credential fill | sed -n 's/^password=//p')
+[ -n "$token" ] || { echo "no credential for $remote from Git's credential helper" >&2; exit 1; }
+tip=$(git ls-remote "$remote" refs/heads/main | cut -f1)
+[ -n "$tip" ] || { echo "$remote has no main branch" >&2; exit 1; }
+echo "tip: $tip"
+
+pkt() { printf '%04x%s' $((${#1} + 4)) "$1"; }
+request=$(mktemp)
+tmp=$(mktemp -d)
+trap 'rm -rf "$request" "$tmp"' EXIT
+{
+	pkt $'command=fetch\n'
+	pkt $'agent=hetchy-measure-behind\n'
+	[ "$format" = sha1 ] || pkt "object-format=$format"$'\n'
+	printf 0001
+	pkt $'ofs-delta\n'
+	pkt "want $tip"$'\n'
+	pkt "have $old"$'\n'
+	pkt $'done\n'
+	printf 0000
+} >"$request"
+
+# One fetch; prints its time and the bytes received, or FAILED. The pack is
+# kept only long enough to check that one came.
+fetch() {
+	local out body
+	body=$(mktemp "$tmp/pack.XXXXXX")
+	out=$(curl -sS -o "$body" -u "oauth2:$token" \
+		-H 'Content-Type: application/x-git-upload-pack-request' \
+		-H 'Accept: application/x-git-upload-pack-result' \
+		-H 'Git-Protocol: version=2' \
+		--data-binary @"$request" \
+		-w '%{http_code} %{time_total} %{size_download}' \
+		"$remote/git-upload-pack" 2>&1) || { echo "FAILED: $out"; rm -f "$body"; return; }
+	set -- $out
+	if [ "$1" = 200 ] && head -c 64 "$body" | grep -q packfile; then
+		awk -v t="$2" -v b="$3" 'BEGIN {printf "%.1f s, %.2f MiB\n", t, b / 1048576}'
+	else
+		echo "FAILED: HTTP $1 after $2 s: $(head -c 200 "$body" | tr -c '[:print:]' ' ')"
+	fi
+	rm -f "$body"
+}
+fresh() {
+	gcloud run services update "$SERVICE" --project "$PROJECT" --region "$REGION" \
+		--update-env-vars "MEASURE_RUN=$(date +%s)" --quiet >/dev/null
+	echo "new revision: the next requests start fresh instances"
+}
+
+step "alone, on a fresh instance"
+fresh
+echo "fetch: $(fetch)"
+
+step "16 at once, on fresh instances"
+fresh
+pids=()
+for i in $(seq 16); do
+	(echo "fetch $i: $(fetch)") &
+	pids+=($!)
+done
+# By process id: a bare wait would wait for the log's tee too, forever.
+wait "${pids[@]}"
+
+step "alone, on a warm instance"
+echo "fetch: $(fetch)"
+
+step "done"
+echo "the log is $log"

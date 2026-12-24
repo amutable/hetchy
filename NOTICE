@@ -1,0 +1,6 @@
+Hetchy
+Copyright 2026 Amutable
+
+Binaries and container images of Hetchy include third-party software under
+its own licenses, reproduced in the THIRD-PARTY-NOTICES that ships with them
+(/licenses in the image). scripts/third-party-notices generates it.

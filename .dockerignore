@@ -1,0 +1,13 @@
+# What the image is built from, and nothing else: no Git history, local
+# files, credentials or tests reach the builder.
+*
+!go.mod
+!go.sum
+!LICENSE
+!NOTICE
+!api
+!cmd
+!internal
+!scripts/third-party-notices
+**/*_test.go
+**/testdata

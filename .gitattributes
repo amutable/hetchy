@@ -1,0 +1,2 @@
+# Stored formats, byte for byte as they were written
+internal/repo/testdata/** -text

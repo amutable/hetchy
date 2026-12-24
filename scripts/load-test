@@ -1,0 +1,180 @@
+#!/usr/bin/env bash
+# Put Hetchy under pressure, locally, and report how it behaves: the real
+# server (cmd/hetchy) on the devcontainer's GCS emulator, under a memory
+# budget (GOMEMLIMIT, default 460MiB: a 512 MiB instance).
+#
+#   scripts/load-test
+#
+# 1. Flood: FLOOD unauthenticated requests (no credential, or a garbage
+#    token), PARALLEL at a time, with Google authentication on. They must
+#    be refused cheaply: the report gives their rate, the server's peak
+#    memory, and how many log lines they cost.
+# 2. Pressure: CLONES clones of a repository of about a million objects
+#    and PUSHES pushes of fresh repositories, all at once. What the
+#    instance has no memory for must be refused as busy, not crash it: the
+#    report gives how many succeeded and how many were refused, the peak
+#    memory, and what a clone and a push cost (from the access log).
+#
+# Needs the devcontainer's GCS emulator ($STORAGE_EMULATOR_HOST), git, curl.
+set -euo pipefail
+
+COMMITS=${COMMITS:-25000}
+FLOOD=${FLOOD:-4000}
+PARALLEL=${PARALLEL:-64}
+CLONES=${CLONES:-24}
+PUSHES=${PUSHES:-4}
+PORT=${PORT:-18081}
+BUCKET=${BUCKET:-hetchy-load}
+export GOMEMLIMIT=${GOMEMLIMIT:-460MiB}
+: "${STORAGE_EMULATOR_HOST:?needs the GCS emulator}"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/hetchy-load.XXXXXX")
+drop_bucket() {
+	local api=$STORAGE_EMULATOR_HOST/storage/v1/b/$BUCKET names
+	while names=$(curl -sf "$api/o?maxResults=1000" | grep -o '"name": *"[^"]*"' | sed 's/.*"\([^"]*\)"$/\1/') &&
+		[ -n "$names" ]; do
+		while read -r n; do
+			curl -s -X DELETE "$api/o/$(printf %s "$n" | sed 's|/|%2F|g')" >/dev/null
+		done <<<"$names"
+	done
+	curl -s -X DELETE "$api" >/dev/null || true
+}
+cleanup() {
+	[ -n "${server:-}" ] && kill "$server" 2>/dev/null || true
+	rm -rf "$work"
+	drop_bucket
+}
+trap cleanup EXIT
+here=$(cd "$(dirname "$0")/.." && pwd)
+
+echo "building the server"
+(cd "$here" && go build -o "$work/hetchy" ./cmd/hetchy)
+drop_bucket
+curl -sf -X POST "$STORAGE_EMULATOR_HOST/storage/v1/b?project=load" \
+	-H 'Content-Type: application/json' -d "{\"name\":\"$BUCKET\"}" >/dev/null
+
+# gen writes a fast-import stream of $1 commits on main, each changing 20
+# of 20000 files a line at a time; $2 makes the content distinct.
+gen() {
+	awk -v n="$1" -v salt="$2" '
+	function data(s) { printf "data %d\n%s\n", length(s), s }
+	BEGIN {
+		for (i = 1; i <= n; i++) {
+			print "commit refs/heads/main"
+			printf "committer Load <load@example.com> %d +0000\n", 1700000000 + i
+			data("commit " i)
+			for (j = 0; j < 20; j++) {
+				k = (i * 20 + j) % 20000
+				body = ""
+				for (l = 0; l < 30; l++)
+					body = body sprintf("line %d of file %d, %s\n", l, k, salt)
+				body = body sprintf("version %d\n", i)
+				printf "M 100644 inline d%03d/f%05d.txt\n", k % 200, k
+				data(body)
+			}
+		}
+	}'
+}
+repo() { # dir, commits, salt
+	git init -q -b main "$1"
+	gen "$2" "$3" | git -C "$1" fast-import --quiet
+	git -C "$1" -c pack.threads=4 repack -adq
+}
+
+start_server() { # name, then environment assignments
+	local name=$1; shift
+	env "$@" HETCHY_STORE=gcs HETCHY_BUCKET=$BUCKET PORT=$PORT \
+		"$work/hetchy" >"$work/server-$name.log" 2>&1 &
+	server=$!
+	for _ in $(seq 100); do curl -s -o /dev/null "http://127.0.0.1:$PORT/health" && return; sleep 0.1; done
+	echo "server did not start"; cat "$work/server-$name.log"; exit 1
+}
+stop_server() { # prints the server's peak resident memory, in MiB
+	local peak
+	peak=$(awk '/VmHWM/ {print $2}' "/proc/$server/status")
+	kill "$server"; wait "$server" 2>/dev/null || true; server=
+	echo $(( peak / 1024 ))
+}
+mean() { # log, path suffix, size field, field: the field's mean over the
+	# successful requests that carried a pack (the size field over 64 KiB):
+	# Git also makes small requests to the same URL (a probe before a large
+	# push; a ref listing before a fetch), which would dilute it.
+	grep '"msg":"request"' "$1" | grep "\"path\":\"[^\"]*$2\"" | grep '"status":200' |
+		awk -v size="\"$3\":" -v field="\"$4\":" '
+		function get(name,   i, rest) {
+			i = index($0, name); if (!i) return -1
+			rest = substr($0, i + length(name)); return rest + 0
+		}
+		get(size) > 65536 {s += get(field); n++}
+		END {if (n) printf "%.0f", s / n; else print "-"}'
+}
+
+echo "generating a repository of $COMMITS commits, and $PUSHES to push"
+repo "$work/seed" "$COMMITS" seed
+for i in $(seq "$PUSHES"); do repo "$work/push$i" 2500 "push $i" & done
+wait
+start_server seed HETCHY_AUTH=none
+git -C "$work/seed" push -q "http://127.0.0.1:$PORT/load.git" main
+stop_server >/dev/null
+
+echo "flood: $FLOOD unauthenticated requests, $PARALLEL at a time"
+start_server flood HETCHY_AUTH=google HETCHY_AUTH_AUDIENCES=https://load.invalid HETCHY_AUTH_DOMAINS=example.com
+t0=$EPOCHREALTIME
+seq "$FLOOD" | xargs -P "$PARALLEL" -I{} sh -c '
+	if [ $(({} % 2)) = 0 ]; then
+		curl -s -o /dev/null -w "%{http_code}\n" "$0/load.git/info/refs?service=git-upload-pack"
+	else
+		curl -s -o /dev/null -w "%{http_code}\n" -H "Authorization: Bearer not.a.token" \
+			--data-binary "0032want 0000000000000000000000000000000000000000" "$0/load.git/git-upload-pack"
+	fi' "http://127.0.0.1:$PORT" >"$work/flood.codes"
+secs=$(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN {printf "%.1f", b - a}')
+flood_peak=$(stop_server)
+refused=$(grep -c '^401$' "$work/flood.codes" || true)
+warns=$(grep -c '"level":"WARN"' "$work/server-flood.log" || true)
+served=$(grep -c '"msg":"request"' "$work/server-flood.log" || true)
+
+echo "pressure: $CLONES clones and $PUSHES pushes at once"
+start_server pressure HETCHY_AUTH=none
+clients=() # waited for by pid: a bare wait would wait for the server too
+for i in $(seq "$CLONES"); do
+	(git clone -q "http://127.0.0.1:$PORT/load.git" "$work/clone$i" >"$work/clone$i.out" 2>&1 &&
+		echo ok >"$work/clone$i.result" || echo failed >"$work/clone$i.result") &
+	clients+=($!)
+done
+for i in $(seq "$PUSHES"); do
+	(git -C "$work/push$i" push -q "http://127.0.0.1:$PORT/pushed$i.git" main >"$work/push$i.out" 2>&1 &&
+		echo ok >"$work/push$i.result" || echo failed >"$work/push$i.result") &
+	clients+=($!)
+done
+wait "${clients[@]}"
+pressure_peak=$(stop_server)
+count() { # pattern of result files, then: ok | busy | other
+	local ok=0 busy=0 other=0 f
+	for f in $work/$1; do
+		if [ "$(cat "$f")" = ok ]; then ok=$((ok + 1))
+		elif grep -q "this server is busy" "${f%.result}.out"; then busy=$((busy + 1))
+		else other=$((other + 1)); fi
+	done
+	echo "$ok | $busy | $other"
+}
+log=$work/server-pressure.log
+
+echo
+echo "| Flood | |"
+echo "|---|---|"
+echo "| requests | $FLOOD in $secs s, all refused: $refused of $FLOOD with 401 |"
+echo "| reached the server's handlers | $served |"
+echo "| warnings logged | $warns |"
+echo "| peak memory | $flood_peak MiB |"
+echo
+echo "| Pressure | Succeeded | Refused as busy | Failed otherwise |"
+echo "|---|---|---|---|"
+echo "| $CLONES clones | $(count 'clone*.result') |"
+echo "| $PUSHES pushes | $(count 'push*.result') |"
+echo
+echo "Peak memory under pressure: $pressure_peak MiB (budget $GOMEMLIMIT)."
+clone() { mean "$log" git-upload-pack bytes_out "$1"; }
+push() { mean "$log" git-receive-pack bytes_in "$1"; }
+echo "A clone: $(clone bytes_out) bytes out, $(clone store_reads) store reads ($(clone store_bytes_read) bytes), $(clone duration_ms) ms."
+echo "A push: $(push bytes_in) bytes in, $(push store_writes) store writes ($(push store_bytes_written) bytes),"\
+	"$(push store_reads) store reads, $(push duration_ms) ms."
