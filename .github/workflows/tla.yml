@@ -1,0 +1,49 @@
+name: TLA+
+
+# The full model check takes many minutes, so it runs when the spec or the
+# code it models changes, weekly, and on demand — not on every push.
+on:
+  push:
+    branches: [main]
+    paths: ['specs/**', 'internal/manifest/**', 'Taskfile.yml', '.github/workflows/tla.yml']
+  pull_request:
+    paths: ['specs/**', 'internal/manifest/**', 'Taskfile.yml', '.github/workflows/tla.yml']
+  schedule:
+    - cron: '17 4 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TASK_VERSION: v3.55.0
+  TASK_SHA256: 82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03
+  TLA_VERSION: v1.8.0
+  TLA_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+  TLA2TOOLS: /opt/tla/tla2tools.jar
+
+jobs:
+  tla:
+    name: Model-check specs/
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Task and the TLA+ tools
+        run: |
+          curl -fsSL -o /tmp/task.tar.gz "https://github.com/go-task/task/releases/download/${TASK_VERSION}/task_linux_amd64.tar.gz"
+          echo "${TASK_SHA256}  /tmp/task.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/task.tar.gz -C /usr/local/bin task
+          sudo mkdir -p /opt/tla
+          sudo curl -fsSL -o "$TLA2TOOLS" "https://github.com/tlaplus/tlaplus/releases/download/${TLA_VERSION}/tla2tools.jar"
+          echo "${TLA_SHA256}  ${TLA2TOOLS}" | sha256sum -c -
+      - name: The hazards are still caught
+        run: task tla:hazards
+      - name: The protocol holds
+        run: task tla

@@ -254,9 +254,6 @@ IMAGE=$REGION-docker.pkg.dev/$PROJECT/hetchy/hetchy:v1
 podman build -f Containerfile --build-arg VERSION=v1 -t $IMAGE .
 gcloud auth print-access-token | podman login -u oauth2accesstoken --password-stdin $REGION-docker.pkg.dev
 podman push $IMAGE
-# or, building remotely instead (needs Cloud Build enabled and its service
-# account allowed to write to the repository):
-#   gcloud builds submit --config cloudbuild.yaml --substitutions=_IMAGE=$IMAGE,_VERSION=v1
 
 gcloud run deploy hetchy \
   --image $IMAGE \

@@ -1,0 +1,19 @@
+# Weekly updates, one pull request for each kind: Go modules, the actions CI
+# is pinned to, and the image's base images, pinned by digest.
+version: 2
+updates:
+  - package-ecosystem: gomod
+    directory: /
+    schedule: {interval: weekly}
+    groups:
+      go: {patterns: ['*']}
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: {interval: weekly}
+    groups:
+      actions: {patterns: ['*']}
+  - package-ecosystem: docker
+    directories: [/, /.devcontainer]
+    schedule: {interval: weekly}
+    groups:
+      images: {patterns: ['*']}

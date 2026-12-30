@@ -1,0 +1,216 @@
+name: CI
+
+# Every change is linted, tested, built for each platform, and its container
+# image built and checked. A version tag (v1.2.3) then also publishes: the
+# image to ghcr.io/amutable/hetchy, and the binaries as a GitHub release.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TASK_VERSION: v3.55.0
+  TASK_SHA256: 82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03
+  IMAGE: ghcr.io/amutable/hetchy
+
+# Actions are pinned by commit: a tag can be moved to other code.
+jobs:
+  test:
+    name: Lint and test (S3 and GCS emulators)
+    runs-on: ubuntu-latest
+    env:
+      # The same emulators as .devcontainer/compose.yaml, published on localhost.
+      S3_ENDPOINT: http://localhost:8333
+      AWS_ACCESS_KEY_ID: hetchy
+      AWS_SECRET_ACCESS_KEY: hetchy-secret
+      AWS_REGION: us-east-1
+      STORAGE_EMULATOR_HOST: http://localhost:4443
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Install Task
+        run: |
+          curl -fsSL -o /tmp/task.tar.gz "https://github.com/go-task/task/releases/download/${TASK_VERSION}/task_linux_amd64.tar.gz"
+          echo "${TASK_SHA256}  /tmp/task.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/task.tar.gz -C /usr/local/bin task
+      - name: Start the storage emulators
+        run: |
+          docker run -d --name s3 -p 8333:8333 -p 9333:9333 \
+            -e AWS_ACCESS_KEY_ID -e AWS_SECRET_ACCESS_KEY \
+            docker.io/chrislusf/seaweedfs:4.59 \
+            server -dir=/data -s3 -s3.port=8333 -ip.bind=0.0.0.0 \
+            -master.volumeSizeLimitMB=64 -volume.max=200
+          docker run -d --name gcs -p 4443:4443 \
+            docker.io/fsouza/fake-gcs-server:1.56.1 \
+            -scheme http -port 4443 -public-host localhost:4443
+          # SeaweedFS keeps each bucket in a collection of its own, created
+          # as several volumes at once: small volumes, and room for many,
+          # so a fresh runner's disk never refuses one (every write would
+          # fail with a 500). Its S3 gateway answers before its volume
+          # server has registered: wait until its master can place a write.
+          for i in $(seq 90); do
+            s3=$(curl -s http://localhost:9333/dir/assign || true)
+            gcs=$(curl -s -o /dev/null -w '%{http_code}' http://localhost:4443/storage/v1/b || true)
+            case "$s3" in *'"fid"'*) [ "$gcs" = 200 ] && exit 0 ;; esac
+            sleep 2
+          done
+          docker logs s3; docker logs gcs; exit 1
+      - run: task lint
+      - run: task test
+      - name: Emulator logs
+        if: failure()
+        run: docker logs s3; docker logs gcs
+
+  build:
+    name: Build ${{ matrix.goos }}/${{ matrix.goarch }}
+    needs: test
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64 }
+          - { goos: linux, goarch: arm64 }
+          - { goos: darwin, goarch: arm64 }
+          - { goos: windows, goarch: amd64 }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: '0'
+        run: |
+          go build ./...
+          mkdir -p dist
+          ext=; [ "$GOOS" = windows ] && ext=.exe
+          go build -trimpath -ldflags "-s -w -X main.version=${GITHUB_REF_NAME}" \
+            -o "dist/hetchy-${GOOS}-${GOARCH}${ext}" ./cmd/hetchy
+          scripts/third-party-notices >"dist/THIRD-PARTY-NOTICES-${GOOS}-${GOARCH}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hetchy-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: dist/
+          if-no-files-found: error
+
+  container:
+    name: Container image (${{ matrix.arch }})
+    needs: test
+    strategy:
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-latest }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg VERSION="$GITHUB_REF_NAME" --build-arg REVISION="$GITHUB_SHA" -f Containerfile -t hetchy:ci .
+      - run: ENGINE=docker scripts/check-image hetchy:ci
+
+  publish:
+    name: Publish the container image
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, container]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write # signs the attestation as this workflow
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      # v1.2.3 is published as 1.2.3, 1.2, 1 and latest; v0.2.3 not as 0;
+      # a pre-release (v1.2.3-rc.1) only as itself.
+      - id: tags
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+      - name: Date the image by its commit, so building it again gives the same
+        run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >>"$GITHUB_ENV"
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Containerfile
+          platforms: linux/amd64,linux/arm64
+          build-args: |
+            VERSION=${{ github.ref_name }}
+            REVISION=${{ github.sha }}
+          tags: ${{ steps.tags.outputs.tags }}
+          # Registries show an index's annotations, not its images' labels.
+          annotations: |
+            index:org.opencontainers.image.title=Hetchy
+            index:org.opencontainers.image.description=A Git server that keeps all of its data in object storage (GCS, S3 or compatible)
+            index:org.opencontainers.image.source=https://github.com/amutable/hetchy
+            index:org.opencontainers.image.licenses=Apache-2.0
+            index:org.opencontainers.image.version=${{ github.ref_name }}
+            index:org.opencontainers.image.revision=${{ github.sha }}
+          outputs: type=registry,oci-mediatypes=true,rewrite-timestamp=true
+          sbom: true
+          provenance: mode=max
+      - name: Check what was published
+        run: |
+          docker pull "$IMAGE@$DIGEST"
+          ENGINE=docker scripts/check-image "$IMAGE@$DIGEST"
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+      # Checked with: gh attestation verify oci://ghcr.io/amutable/hetchy:TAG --owner amutable
+      # GitHub offers these to public repositories only (short of an
+      # enterprise plan), so a private one publishes without.
+      - if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+  release:
+    name: Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Licenses and checksums
+        run: cp LICENSE NOTICE dist/ && cd dist && sha256sum * > SHA256SUMS
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$GITHUB_REF_NAME" in *-*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --generate-notes --verify-tag $pre
