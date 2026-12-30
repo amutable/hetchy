@@ -18,8 +18,9 @@ permissions:
 env:
   TASK_VERSION: v3.55.0
   TASK_SHA256: 82ed42072d958476ee5da1619366bcc6bff06cc567eb1403e83be3b03a21dd03
-  TLA_VERSION: v1.8.0
-  TLA_SHA256: 146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+  # Not v1.8.0: upstream rebuilds that release's files in place.
+  TLA_VERSION: v1.7.4
+  TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
   TLA2TOOLS: /opt/tla/tla2tools.jar
 
 jobs:

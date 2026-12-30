@@ -1,7 +1,7 @@
 version: '3'
 
 vars:
-  TLC: java -XX:+UseParallelGC -cp {{.TLA2TOOLS | default "/opt/tla/tla2tools.jar"}} tlc2.TLC -workers auto -cleanup -noGenerateSpecTE -metadir /tmp/tlc-states
+  TLC: java -XX:+UseParallelGC -cp {{.TLA2TOOLS | default "/opt/tla/tla2tools.jar"}} tlc2.TLC -workers auto -cleanup -metadir /tmp/tlc-states
 
 tasks:
   build:

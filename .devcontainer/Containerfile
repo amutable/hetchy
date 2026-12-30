@@ -16,10 +16,10 @@ RUN set -eux; \
     tar -xzf /tmp/task.tar.gz -C /usr/local/bin task; \
     rm /tmp/task.tar.gz
 
-# TLA+ tools (TLC model checker) for the specs in specs/. The SHA-256 is the
-# one GitHub lists for the release's file.
-ARG TLA_VERSION=v1.8.0
-ARG TLA_SHA256=146093074e502bcb04763af8c32bb70d29f7ce7bc1a0f1107b139725385dcf89
+# TLA+ tools (TLC model checker) for the specs in specs/. Not v1.8.0: upstream
+# rebuilds that release's files in place, so no checksum of them lasts.
+ARG TLA_VERSION=v1.7.4
+ARG TLA_SHA256=936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
 RUN set -eux; \
     apt-get update; \
     apt-get install -y --no-install-recommends default-jre-headless; \
