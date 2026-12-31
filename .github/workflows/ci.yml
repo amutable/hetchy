@@ -1,8 +1,9 @@
 name: CI
 
 # Every change is linted, tested, built for each platform, and its container
-# image built and checked. A version tag (v1.2.3) then also publishes: the
-# image to ghcr.io/amutable/hetchy, and the binaries as a GitHub release.
+# image built and checked. A push to main then also publishes the image to
+# ghcr.io/amutable/hetchy, as main and main-<commit>. A version tag (v1.2.3)
+# publishes it as that version, and the binaries as a GitHub release.
 on:
   push:
     branches: [main]
@@ -124,7 +125,7 @@ jobs:
 
   publish:
     name: Publish the container image
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
     needs: [build, container]
     runs-on: ubuntu-latest
     permissions:
@@ -142,8 +143,17 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
+      # What the image calls itself: v1.2.3, or main-4701a5f for a push to main.
+      - id: version
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) version=$GITHUB_REF_NAME ;;
+            *) version=main-${GITHUB_SHA::7} ;;
+          esac
+          echo "version=$version" >>"$GITHUB_OUTPUT"
       # v1.2.3 is published as 1.2.3, 1.2, 1 and latest; v0.2.3 not as 0;
-      # a pre-release (v1.2.3-rc.1) only as itself.
+      # a pre-release (v1.2.3-rc.1) only as itself. A push to main is
+      # published as main, which moves, and main-4701a5f, which does not.
       - id: tags
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
@@ -152,6 +162,8 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
+            type=raw,value=main,enable=${{ github.ref == 'refs/heads/main' }}
+            type=raw,value=${{ steps.version.outputs.version }},enable=${{ github.ref == 'refs/heads/main' }}
       - name: Date the image by its commit, so building it again gives the same
         run: echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >>"$GITHUB_ENV"
       - id: push
@@ -161,7 +173,7 @@ jobs:
           file: Containerfile
           platforms: linux/amd64,linux/arm64
           build-args: |
-            VERSION=${{ github.ref_name }}
+            VERSION=${{ steps.version.outputs.version }}
             REVISION=${{ github.sha }}
           tags: ${{ steps.tags.outputs.tags }}
           # Registries show an index's annotations, not its images' labels.
@@ -170,7 +182,7 @@ jobs:
             index:org.opencontainers.image.description=A Git server that keeps all of its data in object storage (GCS, S3 or compatible)
             index:org.opencontainers.image.source=https://github.com/amutable/hetchy
             index:org.opencontainers.image.licenses=Apache-2.0
-            index:org.opencontainers.image.version=${{ github.ref_name }}
+            index:org.opencontainers.image.version=${{ steps.version.outputs.version }}
             index:org.opencontainers.image.revision=${{ github.sha }}
           outputs: type=registry,oci-mediatypes=true,rewrite-timestamp=true
           sbom: true

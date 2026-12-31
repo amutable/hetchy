@@ -46,7 +46,9 @@ on-prem.
 `ghcr.io/amutable/hetchy`, for `linux/amd64` and `linux/arm64`. Each release
 is tagged with its version (`1.2.3`), its series (`1.2`, `1`) and `latest`;
 a pre-release only with its version. To deploy, name a version, or better a
-digest.
+digest. Every push to the `main` branch that passes CI is published too, as
+`main` (the newest) and `main-` with the start of its commit
+(`main-4701a5f`), to try what is not released yet.
 
 The image holds the server, CA certificates, time zones, and the licenses of
 everything in it (`/licenses`), on
@@ -256,8 +258,8 @@ How data is laid out and why the update protocol is safe:
 [docs/BACKLOG.md](docs/BACKLOG.md). Reporting a vulnerability:
 [SECURITY.md](SECURITY.md).
 
-**Releasing.** A version tag on `main` publishes the image to GitHub's
-container registry and the binaries as a GitHub release, once CI passes
+**Releasing.** A version tag on `main` publishes the image under that version
+to GitHub's container registry and the binaries as a GitHub release, once CI passes
 (`.github/workflows/ci.yml`); a tag with a suffix (`v1.2.3-rc.1`) is a
 pre-release, and does not move `latest`:
 
